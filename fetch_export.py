@@ -16,7 +16,7 @@ SEL = {
     "login_button": os.environ.get("SEL_LOGIN_BUTTON") or 'form button.signin__submit',
     "live_fleet": os.environ.get("SEL_LIVE_FLEET") or "text=Live Fleet",
     "export_button": os.environ.get("SEL_EXPORT") or "text=Export",
-    "reports_menu": os.environ.get("SEL_REPORTS") or 'a:has-text("Reports"), button:has-text("Reports"), text=Reports',
+    "reports_menu": os.environ.get("SEL_REPORTS") or "",
     "daily_ops_report": os.environ.get("SEL_DAILY_OPS_REPORT") or "",
     "daily_ops_export": os.environ.get("SEL_DAILY_OPS_EXPORT") or "",
 }
@@ -73,7 +73,27 @@ async def download_daily_operations_report():
             page = await browser.new_page(accept_downloads=True)
             page.set_default_timeout(30_000)
             await _login(page, user, password)
-            await page.locator(SEL["reports_menu"]).first.click()
+            if SEL["reports_menu"]:
+                await page.locator(SEL["reports_menu"]).first.click()
+            else:
+                clicked_reports = False
+                for loc in [
+                    page.get_by_role("link", name="Reports", exact=True),
+                    page.get_by_role("button", name="Reports", exact=True),
+                    page.get_by_text("Reports", exact=True),
+                    page.locator('a:has-text("Reports"), button:has-text("Reports")'),
+                ]:
+                    cand = loc.first
+                    if await cand.count() > 0:
+                        try:
+                            if await cand.is_visible():
+                                await cand.click()
+                                clicked_reports = True
+                                break
+                        except Exception:
+                            continue
+                if not clicked_reports:
+                    raise ReportNotReadyError("Could not find the 'Reports' menu item in the sidebar.")
             await page.wait_for_load_state("networkidle")
 
             # Optional intermediate click to open the Daily Operations report section/tab
