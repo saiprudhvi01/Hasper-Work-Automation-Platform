@@ -10,7 +10,7 @@ builds Excel reports, and emails them through Brevo.
 | 09:40 | status_0940 | Fleet Status: Running, Finished, Remaining, all in one Excel |
 | 09:00, 10:00, 11:00, 12:00 | charge_check | Only if any vehicle charge is below 35% |
 | 12:00 | finished_1200 | Finished vehicles Excel (same colour coding as before) |
-| 15:00 | pending_1500 | Pending vehicles Excel (Not dispatched + No signal today) |
+| 15:00 | pending_1500 | Pending vehicles Excel (Covering route) |
 | 15:30 | distance_1530 | All vehicles sorted by trips (most to least), with distance |
 
 Definitions: Running = Covering route + Started. Trips = Dumpyard visits.

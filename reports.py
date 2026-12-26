@@ -1,9 +1,10 @@
 """Load the live fleet export and build the Excel reports.
 
 Status rules (from the fleet export):
-  Running  = Covering route + Started
-  Finished = Finished
-  Remaining/Pending = Not dispatched + No signal today
+  Running   = Covering route + Started
+  Finished  = Finished
+  Remaining = Not dispatched + No signal today
+  Pending (3 PM report) = Covering route
 """
 import re
 import pandas as pd
@@ -14,7 +15,8 @@ from openpyxl.worksheet.filters import AutoFilter
 
 RUNNING = ["Covering route", "Started"]
 FINISHED = ["Finished"]
-PENDING = ["Not dispatched", "No signal today"]
+REMAINING = ["Not dispatched", "No signal today"]
+PENDING = ["Covering route"]
 
 HDR_FILL = PatternFill("solid", start_color="1F4E78", end_color="1F4E78")
 HDR_FONT = Font(name="Arial", size=10, bold=True, color="FFFFFF")
@@ -125,8 +127,8 @@ def build_status_report(df, stamp, path):
 
     running = df[df.status.isin(RUNNING)]
     finished = df[df.status.isin(FINISHED)]
-    remaining = df[df.status.isin(PENDING)]
-    other = df[~df.status.isin(RUNNING + FINISHED + PENDING)]
+    remaining = df[df.status.isin(REMAINING)]
+    other = df[~df.status.isin(RUNNING + FINISHED + REMAINING)]
 
     _header(ws, 3, ["Summary", "Vehicles"])
     summary = [("Running (Covering route + Started)", len(running)),
@@ -197,8 +199,9 @@ def build_finished_report(df, stamp, path):
 
 
 def build_pending_report(df, stamp, path):
-    """3 PM report: pending vehicles (Not dispatched + No signal today)."""
-    pen = df[df.status.isin(PENDING)]
+    """3 PM report: pending vehicles still under Covering route."""
+    pending_norm = {s.lower() for s in PENDING}
+    pen = df[df.status.str.strip().str.lower().isin(pending_norm)]
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Pending Vehicles"

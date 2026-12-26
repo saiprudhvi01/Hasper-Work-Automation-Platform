@@ -63,7 +63,7 @@ def job_finished(df, stamp, out):
 def job_pending(df, stamp, out):
     path = os.path.join(out, safe(f"Pending_Vehicles_{stamp}.xlsx"))
     p = reports.build_pending_report(df, stamp, path)
-    body = f"<p>Pending vehicles at {stamp}: <b>{p['pending']}</b></p>"
+    body = f"<p>Pending vehicles (Covering route) at {stamp}: <b>{p['pending']}</b></p>"
     return f"Pending Vehicles {stamp}", body, [(path, os.path.basename(path))]
 
 

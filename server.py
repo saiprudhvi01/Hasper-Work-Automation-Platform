@@ -50,7 +50,7 @@ JOB_META = [
     {
         "id": "pending_1500",
         "title": "Pending Vehicles",
-        "desc": "Vehicles not dispatched or with no signal today.",
+        "desc": "Vehicles still under Covering route status.",
         "schedule_label": "Daily at 15:00 IST",
         "cron": {"hour": 15, "minute": 0},
     },
