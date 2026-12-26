@@ -193,7 +193,6 @@ def build_finished_report(df, stamp, path):
         ws.cell(row=r, column=6, value="0 vehicles")
     for c in range(1, 6):
         ws.cell(row=r, column=c).font = SEC_FONT
-    ws.freeze_panes = "A2"
     _widths(ws, {"A": 11, "B": 14, "C": 34, "D": 18, "E": 16, "F": 14})
     wb.save(path)
     return {"finished": len(fin), "total_dist": int(fin.dist.sum()), "total_trips": int(fin.trips.sum())}
@@ -242,7 +241,6 @@ def build_distance_report(df, stamp, path):
     if last >= 4:
         ws.conditional_formatting.add(f"F4:F{last}", CellIsRule(operator="greaterThan", formula=["45"], **RED))
         ws.auto_filter = AutoFilter(ref=f"A3:G{last}")
-    ws.freeze_panes = "A4"
     _widths(ws, {"A": 8, "B": 11, "C": 14, "D": 34, "E": 18, "F": 18, "G": 16})
     wb.save(path)
     return {"vehicles": len(d)}
@@ -627,7 +625,7 @@ def build_daily_operations_report(df, report_date_str, path):
                 ),
             )
 
-    ws.freeze_panes = "E4"
+    # No freeze panes so mobile Excel / Sheets can scroll freely in both directions.
 
     # Fleet Summary block (3 blank rows after last data row)
     sum_row = max(last + 4, 8)
