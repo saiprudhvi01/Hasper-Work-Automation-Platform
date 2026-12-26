@@ -26,6 +26,34 @@ class ReportNotReadyError(RuntimeError):
     """Raised when the Daily Vehicle Operations report is not yet available."""
 
 
+async def _describe_page_controls(page):
+    """Collect visible headings and button/link labels for selector debugging."""
+    try:
+        info = await page.evaluate("""() => {
+            const clean = s => (s || '').replace(/\\s+/g, ' ').trim();
+            const headings = [...document.querySelectorAll('h1,h2,h3,h4')]
+                .filter(el => el.offsetParent !== null)
+                .map(el => clean(el.innerText))
+                .filter(Boolean).slice(0, 12);
+            const controls = [...document.querySelectorAll('button, a, [role="button"], [role="tab"]')]
+                .filter(el => el.offsetParent !== null)
+                .map(el => {
+                    const txt = clean(el.innerText);
+                    const aria = clean(el.getAttribute('aria-label'));
+                    const title = clean(el.getAttribute('title'));
+                    const tag = el.tagName.toLowerCase();
+                    const dis = el.disabled ? ' [disabled]' : '';
+                    const label = txt || aria || title;
+                    return label ? `${tag}:${label.slice(0, 50)}${dis}` : null;
+                })
+                .filter(Boolean).slice(0, 35);
+            return { url: location.href, headings, controls };
+        }""")
+        return f"URL: {info['url']}\nHeadings: {info['headings']}\nControls: {info['controls']}"
+    except Exception as exc:
+        return f"URL: {page.url} (could not inspect controls: {exc})"
+
+
 async def _login(page, user, password):
     await page.goto(SITE_URL, wait_until="domcontentloaded")
     await page.fill(SEL["email"], user)
@@ -95,6 +123,7 @@ async def download_daily_operations_report():
                 if not clicked_reports:
                     raise ReportNotReadyError("Could not find the 'Reports' menu item in the sidebar.")
             await page.wait_for_load_state("networkidle")
+            await page.wait_for_timeout(1500)
 
             # Optional intermediate click to open the Daily Operations report section/tab
             if SEL["daily_ops_report"]:
@@ -103,6 +132,7 @@ async def download_daily_operations_report():
                     raise ReportNotReadyError("Daily Vehicle Operations report section not found yet.")
                 await loc.click()
                 await page.wait_for_load_state("networkidle")
+                await page.wait_for_timeout(1500)
             else:
                 for candidate in [
                     'text=/Daily\\s*(Vehicle)?\\s*Operations/i',
@@ -114,13 +144,14 @@ async def download_daily_operations_report():
                             if await loc.is_visible():
                                 await loc.click()
                                 await page.wait_for_load_state("networkidle")
+                                await page.wait_for_timeout(1500)
                                 break
                         except Exception:
                             pass
 
-            # Try explicit export selector first, else prefer Excel/XLSX/CSV, then PDF, then generic Download/Export
+            # Try explicit export selector first, else prefer Excel/XLSX/XLS/CSV, then PDF, then generic Download/Export
             export_candidates = [SEL["daily_ops_export"]] if SEL["daily_ops_export"] else [
-                'button:has-text("Excel"), a:has-text("Excel"), button:has-text("XLSX"), a:has-text("XLSX")',
+                'button:has-text("Excel"), a:has-text("Excel"), button:has-text("XLSX"), a:has-text("XLSX"), button:has-text("XLS"), a:has-text("XLS")',
                 'button:has-text("CSV"), a:has-text("CSV")',
                 'button:has-text("PDF"), a:has-text("PDF")',
                 'button:has-text("Download"), a:has-text("Download"), button:has-text("Export"), a:has-text("Export")',
@@ -139,7 +170,10 @@ async def download_daily_operations_report():
                         continue
 
             if target_loc is None:
-                raise ReportNotReadyError("Daily Vehicle Operations export button not available yet under Reports.")
+                diag = await _describe_page_controls(page)
+                raise ReportNotReadyError(
+                    f"Daily Vehicle Operations export button not available yet under Reports.\n{diag}"
+                )
 
             try:
                 async with page.expect_download(timeout=45_000) as dl_info:
