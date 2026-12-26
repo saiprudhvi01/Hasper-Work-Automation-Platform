@@ -13,6 +13,7 @@ Local test without the website:
 import argparse
 import asyncio
 import datetime as dt
+import html as html_lib
 import os
 import shutil
 import sys
@@ -20,6 +21,7 @@ import tempfile
 import traceback
 from zoneinfo import ZoneInfo
 
+import pdf_report
 import reports
 from mailer import send_email
 
@@ -43,35 +45,100 @@ def get_export(csv_override):
     return asyncio.run(download_live_fleet())
 
 
+def _whatsapp_block(text):
+    """Render a copy-paste-ready WhatsApp overview block for the EMAIL body only."""
+    esc = html_lib.escape(text)
+    return (
+        "<div style='margin-top:16px;padding:12px 14px;background:#E7F8ED;"
+        "border-left:4px solid #16A34A;border-radius:6px;'>"
+        "<div style='font-family:Arial,sans-serif;font-size:12px;font-weight:bold;"
+        "color:#166534;margin-bottom:6px;'>WhatsApp Overview (copy &amp; share)</div>"
+        f"<pre style='margin:0;white-space:pre-wrap;font-family:Consolas,monospace;"
+        f"font-size:13px;line-height:1.45;color:#111827;'>{esc}</pre>"
+        "</div>"
+    )
+
+
+def _attach_pdf(xlsx_path, out_dir, report_kind, stamp, stats):
+    pdf_name = os.path.splitext(os.path.basename(xlsx_path))[0] + ".pdf"
+    pdf_path = os.path.join(out_dir, pdf_name)
+    footer = f"Guntur Municipal Corporation \u2013 Fleet Reports   |   Generated {stamp} IST"
+    pdf_report.build_pdf_from_excel(xlsx_path, pdf_path, report_kind=report_kind, footer_text=footer, stats=stats)
+    return [(xlsx_path, os.path.basename(xlsx_path)), (pdf_path, pdf_name)]
+
+
 def job_status(df, stamp, out):
     path = os.path.join(out, safe(f"Fleet_Status_{stamp}.xlsx"))
     s = reports.build_status_report(df, stamp, path)
-    body = (f"<p>Fleet status at {stamp}</p><ul>"
+    attachments = _attach_pdf(path, out, "status", stamp, s)
+    wa = (
+        f"*Guntur Municipal Corporation – Fleet Status*\n"
+        f"Time: {stamp} IST\n\n"
+        f"Total Vehicles: {s['total']}\n"
+        f"Running: {s['running']} (Covering route + Started)\n"
+        f"Finished: {s['finished']}\n"
+        f"Remaining: {s['remaining']} (Not dispatched + No signal)\n\n"
+        f"Excel & PDF reports attached."
+    )
+    body = (f"<p>Fleet status at {stamp} IST</p><ul>"
             f"<li>Running: {s['running']}</li><li>Finished: {s['finished']}</li>"
-            f"<li>Remaining: {s['remaining']}</li><li>Total: {s['total']}</li></ul>")
-    return f"Fleet Status {stamp}", body, [(path, os.path.basename(path))]
+            f"<li>Remaining: {s['remaining']}</li><li>Total: {s['total']}</li></ul>"
+            f"{_whatsapp_block(wa)}")
+    return f"Fleet Status {stamp}", body, attachments
 
 
 def job_finished(df, stamp, out):
     path = os.path.join(out, safe(f"Finished_Vehicles_{stamp}.xlsx"))
     f = reports.build_finished_report(df, stamp, path)
-    body = (f"<p>Finished vehicles at {stamp}: <b>{f['finished']}</b></p>"
-            f"<p>Total distance {f['total_dist']} km, total dumpyard trips {f['total_trips']}.</p>")
-    return f"Finished Vehicles {stamp}", body, [(path, os.path.basename(path))]
+    attachments = _attach_pdf(path, out, "finished", stamp, f)
+    wa = (
+        f"*Guntur Municipal Corporation – Finished Vehicles*\n"
+        f"Time: {stamp} IST\n\n"
+        f"Finished Vehicles: {f['finished']}\n"
+        f"Total Distance: {f['total_dist']:,} km\n"
+        f"Dumpyard Trips: {f['total_trips']:,}\n\n"
+        f"Excel & PDF reports attached."
+    )
+    body = (f"<p>Finished vehicles at {stamp} IST: <b>{f['finished']}</b></p>"
+            f"<p>Total distance {f['total_dist']:,} km, total dumpyard trips {f['total_trips']:,}.</p>"
+            f"{_whatsapp_block(wa)}")
+    return f"Finished Vehicles {stamp}", body, attachments
 
 
 def job_pending(df, stamp, out):
     path = os.path.join(out, safe(f"Pending_Vehicles_{stamp}.xlsx"))
     p = reports.build_pending_report(df, stamp, path)
-    body = f"<p>Pending vehicles (Covering route) at {stamp}: <b>{p['pending']}</b></p>"
-    return f"Pending Vehicles {stamp}", body, [(path, os.path.basename(path))]
+    attachments = _attach_pdf(path, out, "pending", stamp, p)
+    wa = (
+        f"*Guntur Municipal Corporation – Pending Vehicles*\n"
+        f"Time: {stamp} IST\n\n"
+        f"Pending (Covering route): {p['pending']}\n\n"
+        f"Excel & PDF reports attached."
+    )
+    body = (f"<p>Pending vehicles (Covering route) at {stamp} IST: <b>{p['pending']}</b></p>"
+            f"{_whatsapp_block(wa)}")
+    return f"Pending Vehicles {stamp}", body, attachments
 
 
 def job_distance(df, stamp, out):
     path = os.path.join(out, safe(f"Trips_Distance_{stamp}.xlsx"))
-    reports.build_distance_report(df, stamp, path)
-    body = f"<p>All {len(df)} vehicles sorted by dumpyard trips (most to least), then distance.</p>"
-    return f"Trips and Distance {stamp}", body, [(path, os.path.basename(path))]
+    d_stats = reports.build_distance_report(df, stamp, path)
+    attachments = _attach_pdf(path, out, "distance", stamp, d_stats)
+    total_trips = int(df.trips.sum()) if len(df) else 0
+    total_dist = int(df.dist.sum()) if len(df) else 0
+    over_45 = int((df.dist > 45).sum()) if len(df) else 0
+    wa = (
+        f"*Guntur Municipal Corporation – Trips & Distance*\n"
+        f"Time: {stamp} IST\n\n"
+        f"Total Vehicles: {len(df)}\n"
+        f"Total Trips: {total_trips:,}\n"
+        f"Total Distance: {total_dist:,} km\n"
+        f"Above 45 km: {over_45}\n\n"
+        f"Excel & PDF reports attached."
+    )
+    body = (f"<p>All {len(df)} vehicles sorted by dumpyard trips (most to least), then distance.</p>"
+            f"{_whatsapp_block(wa)}")
+    return f"Trips and Distance {stamp}", body, attachments
 
 
 def job_charge(df, stamp, out):
@@ -81,10 +148,18 @@ def job_charge(df, stamp, out):
     rows = "".join(
         f"<tr><td>{r.ward}</td><td>{r.vehicle}</td><td>{r.driver}</td><td>{r.status}</td><td>{int(r.charge)}%</td></tr>"
         for r in low.itertuples(index=False))
-    body = (f"<p>Charge alert at {stamp}: {len(low)} vehicle(s) below {CHARGE_THRESHOLD}%.</p>"
+    wa_lines = [f"• {r.vehicle} (Ward {r.ward}) – {int(r.charge)}%" for r in low.itertuples(index=False)]
+    wa = (
+        f"*GMC Fleet Charge Alert (<{CHARGE_THRESHOLD}%)*\n"
+        f"Time: {stamp} IST\n"
+        f"Vehicles low: {len(low)}\n\n"
+        + "\n".join(wa_lines)
+    )
+    body = (f"<p>Charge alert at {stamp} IST: {len(low)} vehicle(s) below {CHARGE_THRESHOLD}%.</p>"
             "<table border='1' cellpadding='4' cellspacing='0'>"
             "<tr><th>Ward</th><th>Vehicle</th><th>Driver</th><th>Status</th><th>Charge</th></tr>"
-            f"{rows}</table>")
+            f"{rows}</table>"
+            f"{_whatsapp_block(wa)}")
     return f"CHARGE ALERT below {CHARGE_THRESHOLD}% - {stamp}", body, []
 
 
@@ -111,6 +186,22 @@ def _run_daily_ops_job(csv_override, stamp, report_date_str, out):
     try:
         df = reports.load_daily_operations(export)
         stats = reports.build_daily_operations_report(df, report_date_str, out_xlsx)
+        attachments = _attach_pdf(out_xlsx, out, "daily_ops", stamp, stats)
+        over_45 = sum(
+            1 for v in df["daily_km"]
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 45
+        ) if "daily_km" in df.columns else 0
+        nd_line = f"\nNo Data (ND): {stats['nd_count']}" if stats["nd_count"] else ""
+        wa = (
+            f"*Guntur Municipal Corporation – Daily Vehicle Operations*\n"
+            f"Date: {report_date_str} | Time: {stamp} IST\n\n"
+            f"Total Vehicles: {stats['total']}\n"
+            f"Active (>0 km): {stats['active']}\n"
+            f"Dumpyard Trips: {stats['total_trips']:,}\n"
+            f"Total Distance: {stats['total_dist']:,} km\n"
+            f"Above 45 km: {over_45}{nd_line}\n\n"
+            f"Excel & PDF reports attached."
+        )
         nd_note = f", No data (ND): {stats['nd_count']}" if stats["nd_count"] else ""
         missing_keys = df.attrs.get("missing_keys") or []
         warn_html = ""
@@ -126,16 +217,18 @@ def _run_daily_ops_job(csv_override, stamp, report_date_str, out):
             f"<ul>"
             f"<li>Total vehicles: {stats['total']}</li>"
             f"<li>Active vehicles (&gt;0 km): {stats['active']}</li>"
-            f"<li>Total dumpyard trips: {stats['total_trips']}</li>"
+            f"<li>Total dumpyard trips: {stats['total_trips']:,}</li>"
             f"<li>Total distance: {stats['total_dist']:,} km{nd_note}</li>"
+            f"<li>Vehicles above 45 km: {over_45}</li>"
             f"</ul>"
             f"{warn_html}"
-            f"<p>Includes the interactive <b>Find Vehicle</b> sheet and exact colour coding.</p>"
+            f"{_whatsapp_block(wa)}"
+            f"<p>Includes Excel (with interactive <b>Find Vehicle</b> sheet) and colour-coded PDF.</p>"
         )
         return (
             f"Daily Vehicle Operations Report - {report_date_str}",
             body,
-            [(out_xlsx, os.path.basename(out_xlsx))],
+            attachments,
             downloaded_dir,
         )
     except Exception:
