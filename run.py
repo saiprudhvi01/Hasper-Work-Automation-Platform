@@ -94,7 +94,58 @@ JOBS = {
     "pending_1500": job_pending,
     "distance_1530": job_distance,
     "charge_check": job_charge,
+    "daily_ops_1600": None,  # special Reports-section fetcher & styled 21-column builder
 }
+
+
+def _run_daily_ops_job(csv_override, stamp, report_date_str, out):
+    if csv_override:
+        export = csv_override
+        downloaded_dir = None
+    else:
+        from fetch_export import download_daily_operations_report
+        export = asyncio.run(download_daily_operations_report())
+        downloaded_dir = os.path.dirname(export)
+
+    out_xlsx = os.path.join(out, safe(f"Daily_Vehicle_Operations_{report_date_str}.xlsx"))
+    try:
+        df = reports.load_daily_operations(export)
+        stats = reports.build_daily_operations_report(df, report_date_str, out_xlsx)
+        nd_note = f", No data (ND): {stats['nd_count']}" if stats["nd_count"] else ""
+        body = (
+            f"<p><b>Guntur Municipal Corporation \u2013 Daily Vehicle Operations Report</b></p>"
+            f"<p>Report date: {report_date_str} (generated {stamp} IST)</p>"
+            f"<ul>"
+            f"<li>Total vehicles: {stats['total']}</li>"
+            f"<li>Active vehicles (&gt;0 km): {stats['active']}</li>"
+            f"<li>Total dumpyard trips: {stats['total_trips']}</li>"
+            f"<li>Total distance: {stats['total_dist']:,} km{nd_note}</li>"
+            f"</ul>"
+            f"<p>Includes the interactive <b>Find Vehicle</b> sheet and exact colour coding.</p>"
+        )
+        return (
+            f"Daily Vehicle Operations Report - {report_date_str}",
+            body,
+            [(out_xlsx, os.path.basename(out_xlsx))],
+            downloaded_dir,
+        )
+    except Exception:
+        # If the downloaded file is a PDF whose table layout could not be parsed, still deliver it.
+        if str(export).lower().endswith(".pdf") and os.path.exists(export):
+            raw_name = os.path.basename(export)
+            body = (
+                f"<p><b>Daily Vehicle Operations Report</b> ({report_date_str})</p>"
+                f"<p>Downloaded PDF from Reports section (attached directly).</p>"
+            )
+            return (
+                f"Daily Vehicle Operations Report - {report_date_str}",
+                body,
+                [(export, raw_name)],
+                downloaded_dir,
+            )
+        if downloaded_dir and os.path.basename(downloaded_dir).startswith("fleet_"):
+            shutil.rmtree(downloaded_dir, ignore_errors=True)
+        raise
 
 
 def execute_job(job_name, csv_override=None, dry_run=False, notify_error=True):
@@ -104,19 +155,25 @@ def execute_job(job_name, csv_override=None, dry_run=False, notify_error=True):
     report_to = os.environ.get("REPORT_TO_EMAIL", "")
     now = now_ist()
     stamp = now.strftime("%d %b %Y %H:%M")
+    report_date_str = now.strftime("%d %B %Y")
     out = tempfile.mkdtemp(prefix="report_")
     downloaded_dir = None
     try:
-        export = get_export(csv_override)
-        if not csv_override and export:
-            downloaded_dir = os.path.dirname(export)
-        df = reports.load_fleet(export)
-        result = JOBS[job_name](df, stamp, out)
-        if result is None:
-            msg = f"[{stamp}] {job_name}: nothing to send (no vehicle below {CHARGE_THRESHOLD}%)"
-            print(msg)
-            return {"status": "skipped", "job": job_name, "stamp": stamp, "message": msg}
-        subject, html, attachments = result
+        if job_name == "daily_ops_1600":
+            subject, html, attachments, downloaded_dir = _run_daily_ops_job(
+                csv_override, stamp, report_date_str, out
+            )
+        else:
+            export = get_export(csv_override)
+            if not csv_override and export:
+                downloaded_dir = os.path.dirname(export)
+            df = reports.load_fleet(export)
+            result = JOBS[job_name](df, stamp, out)
+            if result is None:
+                msg = f"[{stamp}] {job_name}: nothing to send (no vehicle below {CHARGE_THRESHOLD}%)"
+                print(msg)
+                return {"status": "skipped", "job": job_name, "stamp": stamp, "message": msg}
+            subject, html, attachments = result
         if dry_run:
             saved = []
             for p, n in attachments:
@@ -133,7 +190,11 @@ def execute_job(job_name, csv_override=None, dry_run=False, notify_error=True):
         msg = f"Sent '{subject}' to {report_to} (messageId {msg_id})"
         print(f"[{stamp}] {msg}")
         return {"status": "ok", "job": job_name, "stamp": stamp, "subject": subject, "message_id": msg_id, "message": msg}
-    except Exception:
+    except Exception as exc:
+        if exc.__class__.__name__ == "ReportNotReadyError" and not notify_error:
+            msg = f"[{stamp}] {job_name}: not ready yet ({exc})"
+            print(msg)
+            return {"status": "skipped", "job": job_name, "stamp": stamp, "message": msg}
         err = traceback.format_exc()
         print(err, file=sys.stderr)
         if notify_error and not dry_run and report_to and os.environ.get("BREVO_API_KEY"):

@@ -61,6 +61,14 @@ JOB_META = [
         "schedule_label": "Daily at 15:30 IST",
         "cron": {"hour": 15, "minute": 30},
     },
+    {
+        "id": "daily_ops_1600",
+        "title": "Daily Vehicle Operations",
+        "desc": "Fetches from Reports section (4\u20135 PM IST) and sends the colour-coded 21-column Excel with Find Vehicle sheet.",
+        "schedule_label": "Auto-checks 16:00\u201317:00 IST (every 10 min until sent)",
+        "cron": {"hour": 16, "minute": "0,10,20,30,40,50"},
+        "extra_crons": [{"hour": 17, "minute": 0}],
+    },
 ]
 JOB_BY_ID = {j["id"]: j for j in JOB_META}
 
@@ -72,6 +80,7 @@ _state_lock = threading.Lock()
 _current_job = None
 _history = deque(maxlen=30)
 _scheduler = None
+_daily_ops_sent_date = None
 
 
 def _now_str():
@@ -105,12 +114,23 @@ def _record_finish(job_id, trigger, started_at, status, message):
 
 
 def _run_job_sync(job_id, trigger="manual"):
+    global _daily_ops_sent_date
+    today_ist = dt.datetime.now(IST).strftime("%Y-%m-%d")
+    if trigger == "auto" and job_id == "daily_ops_1600" and _daily_ops_sent_date == today_ist:
+        return True, f"Already sent today ({today_ist})."
+
     if not _job_lock.acquire(blocking=False):
         return False, "Another report job is already running. Please wait."
     started_at = _now_str()
     _record_start(job_id, trigger)
+    # Between 16:00 and 16:50 auto-checks, silently retry if report isn't posted yet;
+    # alert on the final 17:00 IST attempt or on manual clicks.
+    is_final_auto = (job_id == "daily_ops_1600" and trigger == "auto" and dt.datetime.now(IST).hour >= 17)
+    notify_err = True if (job_id != "daily_ops_1600" or trigger != "auto" or is_final_auto) else False
     try:
-        res = fleet_run.execute_job(job_id)
+        res = fleet_run.execute_job(job_id, notify_error=notify_err)
+        if job_id == "daily_ops_1600" and res["status"] == "ok":
+            _daily_ops_sent_date = today_ist
         _record_finish(job_id, trigger, started_at, res["status"], res["message"])
         return True, res["message"]
     except Exception as exc:
@@ -121,14 +141,18 @@ def _run_job_sync(job_id, trigger="manual"):
 
 
 def _start_job_async(job_id, trigger="manual"):
+    global _daily_ops_sent_date
     if not _job_lock.acquire(blocking=False):
         return False, "Another report job is already running. Please wait."
     started_at = _now_str()
     _record_start(job_id, trigger)
 
     def _worker():
+        global _daily_ops_sent_date
         try:
             res = fleet_run.execute_job(job_id)
+            if job_id == "daily_ops_1600" and res["status"] == "ok":
+                _daily_ops_sent_date = dt.datetime.now(IST).strftime("%Y-%m-%d")
             _record_finish(job_id, trigger, started_at, res["status"], res["message"])
         except Exception as exc:
             _record_finish(job_id, trigger, started_at, "error", str(exc) or exc.__class__.__name__)
@@ -156,6 +180,18 @@ def start_scheduler():
             max_instances=1,
             misfire_grace_time=300,
         )
+        for extra_idx, extra_cron in enumerate(meta.get("extra_crons", []), 1):
+            sched.add_job(
+                func=_run_job_sync,
+                trigger=CronTrigger(timezone=IST, **extra_cron),
+                args=[meta["id"], "auto"],
+                id=f"{meta['id']}_extra_{extra_idx}",
+                name=f"{meta['title']} (final check)",
+                replace_existing=True,
+                coalesce=True,
+                max_instances=1,
+                misfire_grace_time=300,
+            )
     sched.start()
     atexit.register(lambda: sched.shutdown(wait=False) if sched.running else None)
     _scheduler = sched
@@ -167,8 +203,13 @@ def _next_runs():
     if _scheduler and _scheduler.running:
         for job in _scheduler.get_jobs():
             nxt = job.next_run_time
-            out[job.id] = nxt.astimezone(IST).strftime("%d %b %Y %H:%M IST") if nxt else "—"
-    return out
+            if not nxt:
+                continue
+            base_id = job.id.split("_extra_")[0]
+            prev = out.get(base_id)
+            if prev is None or nxt < prev[0]:
+                out[base_id] = (nxt, nxt.astimezone(IST).strftime("%d %b %Y %H:%M IST"))
+    return {k: v[1] for k, v in out.items()}
 
 
 def _api_key_valid():

@@ -12,6 +12,7 @@ builds Excel reports, and emails them through Brevo.
 | 12:00 | finished_1200 | Finished vehicles Excel (same colour coding as before) |
 | 15:00 | pending_1500 | Pending vehicles Excel (Covering route) |
 | 15:30 | distance_1530 | All vehicles sorted by trips (most to least), with distance |
+| 16:00–17:00 | daily_ops_1600 | Daily Vehicle Operations Report from Reports section (21 columns, exact colour coding + Find Vehicle sheet; retries every 10 min until available) |
 
 Definitions: Running = Covering route + Started. Trips = Dumpyard visits.
 Render cron uses UTC; render.yaml already converts the IST times.

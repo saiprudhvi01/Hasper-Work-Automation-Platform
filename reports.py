@@ -6,6 +6,7 @@ Status rules (from the fleet export):
   Remaining = Not dispatched + No signal today
   Pending (3 PM report) = Covering route
 """
+import datetime as dt
 import re
 import pandas as pd
 import openpyxl
@@ -251,3 +252,521 @@ def charge_alerts(df, threshold=35):
     """Vehicles with charge below threshold, lowest first. Empty if no data."""
     low = df[df.charge.notna() & (df.charge < threshold)]
     return low.sort_values("charge")[["ward", "vehicle", "driver", "status", "charge"]]
+
+
+# ---------- Daily Vehicle Operations Report (21 columns + Find Vehicle) ----------
+
+DAILY_OPS_NAVY = "1F3A5F"
+DAILY_OPS_SUB = "E8EEF5"
+DAILY_OPS_SUMMARY = "F2F5F9"
+DAILY_OPS_TRIP_FILLS = {
+    3: "BDD7EE",
+    2: "F8CBAD",
+    1: "FFEB9C",
+    0: "C6EFCE",
+}
+DAILY_OPS_DIST_RED = "FFC7CE"
+
+DAILY_OPS_HEADERS = [
+    "S.No.",
+    "Ward No.",
+    "HPL No.",
+    "Driver Name",
+    "Dumpyard Trips",
+    "Daily (km)",
+    "Monthly (km)",
+    "Start Time",
+    "End Time",
+    "Trip 1 Start",
+    "Trip 2 Start",
+    "Trip 3 Start",
+    "Time On Route",
+    "Points Assigned",
+    "Points Covered",
+    "Points Missed",
+    "Points Covered (%)",
+    "Route Length (km)",
+    "Route Covered (km)",
+    "Route Missed (km)",
+    "Route Covered (%)",
+]
+
+_DAILY_OPS_ALIASES = {
+    "ward": ("ward no.", "ward no", "ward"),
+    "hpl": ("hpl no.", "hpl no", "hpl", "vehicle", "vehicle no.", "vehicle no"),
+    "driver": ("driver name", "driver"),
+    "trips": ("dumpyard trips", "dumpyard visits", "trips"),
+    "daily_km": ("daily (km)", "distance today (km)", "dist. today (km)", "daily km"),
+    "monthly_km": ("monthly (km)", "monthly km", "month (km)"),
+    "start_time": ("start time", "start"),
+    "end_time": ("end time", "end"),
+    "trip1": ("trip 1 start", "trip 1"),
+    "trip2": ("trip 2 start", "trip 2"),
+    "trip3": ("trip 3 start", "trip 3"),
+    "time_on_route": ("time on route", "route time", "duration on route"),
+    "pts_assigned": ("points assigned", "assigned points"),
+    "pts_covered": ("points covered", "covered points"),
+    "pts_missed": ("points missed", "missed points"),
+    "pts_pct": ("points covered (%)", "points covered %", "points %"),
+    "route_len": ("route length (km)", "route length"),
+    "route_cov": ("route covered (km)", "route covered"),
+    "route_miss": ("route missed (km)", "route missed"),
+    "route_pct": ("route covered (%)", "route covered %", "route %"),
+}
+
+
+def _norm_header(h):
+    return re.sub(r"\s+", " ", str(h or "").strip().lower())
+
+
+def _is_nd(val):
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return False
+    return str(val).strip().upper() == "ND"
+
+
+def _is_blank(val):
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return True
+    s = str(val).strip()
+    return s == "" or s.lower() == "nan" or s == "-"
+
+
+def _parse_int_or_nd(val):
+    if _is_nd(val):
+        return "ND"
+    if _is_blank(val):
+        return None
+    s = str(val).replace(",", "").strip()
+    try:
+        return int(round(float(s)))
+    except ValueError:
+        return s
+
+
+def _parse_float_or_nd(val):
+    if _is_nd(val):
+        return "ND"
+    if _is_blank(val):
+        return None
+    s = str(val).replace(",", "").replace("%", "").strip()
+    try:
+        return float(s)
+    except ValueError:
+        return s
+
+
+def _parse_hpl(val):
+    """Return numeric vehicle id when possible (formatted as 'HPL 0' in Excel)."""
+    if _is_blank(val):
+        return ""
+    s = str(val).strip()
+    m = re.fullmatch(r"(?i)(?:HPL\s*[-_]?\s*)?(\d+)(?:\.0+)?", s)
+    if m:
+        return int(m.group(1))
+    return s
+
+
+def _parse_ward(val):
+    if _is_blank(val):
+        return "Unassigned"
+    s = str(val).strip()
+    m = re.fullmatch(r"(\d+)(?:\.0+)?", s)
+    if m:
+        return int(m.group(1))
+    return s
+
+
+def _parse_time_or_nd(val):
+    if _is_nd(val):
+        return "ND"
+    if _is_blank(val):
+        return None
+    if isinstance(val, dt.time):
+        return dt.time(val.hour, val.minute)
+    if isinstance(val, dt.datetime):
+        return dt.time(val.hour, val.minute)
+    s = str(val).strip()
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})(?::(\d{2}))?", s)
+    if m:
+        h, mi = int(m.group(1)), int(m.group(2))
+        if 0 <= h <= 23 and 0 <= mi <= 59:
+            return dt.time(h, mi)
+    return s
+
+
+def _parse_duration_or_nd(val):
+    if _is_nd(val):
+        return "ND"
+    if _is_blank(val):
+        return None
+    if isinstance(val, dt.timedelta):
+        return val
+    s = str(val).strip()
+    m = re.fullmatch(r"(\d+)\s*h\s*(\d+)\s*m", s, re.I)
+    if m:
+        return dt.timedelta(hours=int(m.group(1)), minutes=int(m.group(2)))
+    m = re.fullmatch(r"(\d+)\s*:\s*(\d{2})(?::(\d{2}))?", s)
+    if m:
+        return dt.timedelta(hours=int(m.group(1)), minutes=int(m.group(2)), seconds=int(m.group(3) or 0))
+    return s
+
+
+def _find_header_row(rows):
+    """Find the index of the header row containing HPL/Vehicle and Ward."""
+    for idx, row in enumerate(rows[:15]):
+        normed = {_norm_header(c) for c in row}
+        has_hpl = any(a in normed for a in _DAILY_OPS_ALIASES["hpl"])
+        has_ward = any(a in normed for a in _DAILY_OPS_ALIASES["ward"])
+        if has_hpl and has_ward:
+            return idx
+    return None
+
+
+def _extract_rows_from_file(path):
+    p = str(path).lower()
+    if p.endswith((".xlsx", ".xls")):
+        if p.endswith(".xlsx"):
+            wb = openpyxl.load_workbook(path, data_only=True)
+            ws = wb[wb.sheetnames[0]]
+            return [[cell.value for cell in row] for row in ws.iter_rows()]
+        df_raw = pd.read_excel(path, header=None, dtype=object)
+        return [list(r) for r in df_raw.itertuples(index=False, name=None)]
+    if p.endswith(".csv"):
+        df_raw = pd.read_csv(path, header=None, dtype=str, encoding="utf-8-sig")
+        return [list(r) for r in df_raw.itertuples(index=False, name=None)]
+    if p.endswith(".pdf"):
+        try:
+            import pdfplumber
+        except ImportError as exc:
+            raise RuntimeError("pdfplumber is required to parse PDF reports") from exc
+        extracted = []
+        with pdfplumber.open(path) as pdf:
+            for page in pdf.pages:
+                for tbl in page.extract_tables() or []:
+                    extracted.extend(tbl)
+        return extracted
+    raise ValueError(f"Unsupported Daily Operations file format: {path}")
+
+
+def load_daily_operations(path):
+    """Load the Daily Vehicle Operations export (XLSX, XLS, CSV, or PDF)."""
+    rows = _extract_rows_from_file(path)
+    hdr_idx = _find_header_row(rows)
+    if hdr_idx is None:
+        raise KeyError("Could not locate Daily Operations header row (expected Ward No. and HPL No. columns)")
+    headers = [_norm_header(c) for c in rows[hdr_idx]]
+    col_map = {}
+    for key, aliases in _DAILY_OPS_ALIASES.items():
+        for alias in aliases:
+            if alias in headers:
+                col_map[key] = headers.index(alias)
+                break
+    if "hpl" not in col_map:
+        raise KeyError("Missing required HPL No. / Vehicle column in Daily Operations export")
+
+    def _get(row, key):
+        idx = col_map.get(key)
+        if idx is None or idx >= len(row):
+            return None
+        return row[idx]
+
+    records = []
+    for row in rows[hdr_idx + 1:]:
+        raw_hpl = _get(row, "hpl")
+        if _is_blank(raw_hpl):
+            continue
+        # Stop at summary / footer rows
+        first_cell = str(row[0] or "").strip().lower() if row else ""
+        if first_cell in ("fleet summary", "total vehicles", "colour key", "color key"):
+            break
+        hpl_str = str(raw_hpl).strip()
+        if hpl_str.lower() in ("hpl no.", "hpl no", "vehicle"):
+            continue
+        driver_raw = _get(row, "driver")
+        driver = "-" if _is_blank(driver_raw) else str(driver_raw).strip()
+        records.append({
+            "ward": _parse_ward(_get(row, "ward")),
+            "hpl": _parse_hpl(raw_hpl),
+            "driver": driver,
+            "trips": _parse_int_or_nd(_get(row, "trips")),
+            "daily_km": _parse_int_or_nd(_get(row, "daily_km")),
+            "monthly_km": _parse_int_or_nd(_get(row, "monthly_km")),
+            "start_time": _parse_time_or_nd(_get(row, "start_time")),
+            "end_time": _parse_time_or_nd(_get(row, "end_time")),
+            "trip1": _parse_time_or_nd(_get(row, "trip1")),
+            "trip2": _parse_time_or_nd(_get(row, "trip2")),
+            "trip3": _parse_time_or_nd(_get(row, "trip3")),
+            "time_on_route": _parse_duration_or_nd(_get(row, "time_on_route")),
+            "pts_assigned": _parse_int_or_nd(_get(row, "pts_assigned")),
+            "pts_covered": _parse_int_or_nd(_get(row, "pts_covered")),
+            "pts_missed": _parse_int_or_nd(_get(row, "pts_missed")),
+            "pts_pct": _parse_float_or_nd(_get(row, "pts_pct")),
+            "route_len": _parse_float_or_nd(_get(row, "route_len")),
+            "route_cov": _parse_float_or_nd(_get(row, "route_cov")),
+            "route_miss": _parse_float_or_nd(_get(row, "route_miss")),
+            "route_pct": _parse_float_or_nd(_get(row, "route_pct")),
+        })
+
+    cols = list(_DAILY_OPS_ALIASES.keys())
+    return pd.DataFrame(records, columns=cols)
+
+
+def _daily_ops_sort_key(rec):
+    trips = rec.trips
+    if isinstance(trips, (int, float)) and not isinstance(trips, bool):
+        trip_key = (0, -int(trips))
+    elif trips == "ND":
+        trip_key = (2, 0)
+    else:
+        trip_key = (1, 0)
+    ward = rec.ward
+    if isinstance(ward, int):
+        ward_key = (0, ward, "")
+    elif str(ward).lower() == "unassigned":
+        ward_key = (2, 0, "")
+    else:
+        ward_key = (1, 0, str(ward).lower())
+    hpl = rec.hpl
+    hpl_key = (0, hpl, "") if isinstance(hpl, int) else (1, 0, str(hpl).lower())
+    return (trip_key, ward_key, hpl_key)
+
+
+def build_daily_operations_report(df, report_date_str, path):
+    """Build the styled 21-column Daily Vehicle Operations Excel + Find Vehicle tab."""
+    sorted_rows = sorted(df.itertuples(index=False), key=_daily_ops_sort_key)
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Daily Operations"
+
+    navy_fill = PatternFill("solid", start_color=DAILY_OPS_NAVY, end_color=DAILY_OPS_NAVY)
+    sub_fill = PatternFill("solid", start_color=DAILY_OPS_SUB, end_color=DAILY_OPS_SUB)
+    sum_fill = PatternFill("solid", start_color=DAILY_OPS_SUMMARY, end_color=DAILY_OPS_SUMMARY)
+
+    # Row 1: Title banner
+    ws.merge_cells("A1:D1")
+    for c in range(1, 22):
+        cell = ws.cell(row=1, column=c)
+        cell.fill = navy_fill
+    ws["A1"] = "Guntur Municipal Corporation \u2013 Daily Vehicle Operations Report"
+    ws["A1"].font = Font(name="Arial", size=12, bold=True, color="FFFFFF")
+    ws["A1"].alignment = Alignment(horizontal="left", vertical="center")
+    ws.row_dimensions[1].height = 24
+
+    # Row 2: Subtitle bar
+    ws.merge_cells("A2:D2")
+    for c in range(1, 22):
+        ws.cell(row=2, column=c).fill = sub_fill
+    ws["A2"] = f"Report date: {report_date_str}   |   Solid Waste Management"
+    ws["A2"].font = Font(name="Arial", size=10, color="1F3A5F")
+    ws["A2"].alignment = Alignment(horizontal="left", vertical="center")
+    ws.row_dimensions[2].height = 18
+
+    # Row 3: Header row
+    for i, label in enumerate(DAILY_OPS_HEADERS, 1):
+        c = ws.cell(row=3, column=i, value=label)
+        c.fill = navy_fill
+        c.font = Font(name="Arial", size=10, bold=True, color="FFFFFF")
+        c.border = BORDER
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    ws.row_dimensions[3].height = 30
+
+    # Rows 4..last: Data rows
+    r = 4
+    num_fmt_int = "#,##0"
+    num_fmt_dec = "0.0"
+    for idx, x in enumerate(sorted_rows, 1):
+        vals = [
+            idx, x.ward, x.hpl, x.driver, x.trips,
+            x.daily_km, x.monthly_km,
+            x.start_time, x.end_time, x.trip1, x.trip2, x.trip3,
+            x.time_on_route,
+            x.pts_assigned, x.pts_covered, x.pts_missed, x.pts_pct,
+            x.route_len, x.route_cov, x.route_miss, x.route_pct,
+        ]
+        for ci, v in enumerate(vals, 1):
+            c = ws.cell(row=r, column=ci, value=v)
+            c.font = BODY_FONT
+            c.border = BORDER
+            c.alignment = Alignment(horizontal="left" if ci == 4 else "center", vertical="center")
+            if ci == 2 and isinstance(v, int):
+                c.number_format = "00"
+            elif ci == 3 and isinstance(v, int):
+                c.number_format = '"HPL "0'
+            elif ci in (6, 7, 14, 15, 16) and isinstance(v, (int, float)):
+                c.number_format = num_fmt_int
+            elif ci in (17, 18, 19, 20, 21) and isinstance(v, (int, float)):
+                c.number_format = num_fmt_dec
+            elif ci in (8, 9, 10, 11, 12) and isinstance(v, dt.time):
+                c.number_format = "H:MM"
+            elif ci == 13 and isinstance(v, dt.timedelta):
+                c.number_format = '[H]"h "MM"m"'
+        r += 1
+
+    last = r - 1
+    if last >= 4:
+        ws.auto_filter = AutoFilter(ref=f"A3:U{last}")
+        # Conditional formatting: red daily distance > 45 km (ignore text like "ND")
+        ws.conditional_formatting.add(
+            f"F4:F{last}",
+            FormulaRule(
+                formula=["AND(ISNUMBER(F4),F4>45)"],
+                fill=PatternFill("solid", start_color=DAILY_OPS_DIST_RED, end_color=DAILY_OPS_DIST_RED),
+                font=Font(name="Arial", size=10, color="9C0006", bold=True),
+            ),
+        )
+        # Conditional formatting: dumpyard trips colours matching exact workbook palette
+        for trip_val, hex_color in DAILY_OPS_TRIP_FILLS.items():
+            ws.conditional_formatting.add(
+                f"E4:E{last}",
+                CellIsRule(
+                    operator="equal",
+                    formula=[str(trip_val)],
+                    fill=PatternFill("solid", start_color=hex_color, end_color=hex_color),
+                ),
+            )
+
+    ws.freeze_panes = "E4"
+
+    # Fleet Summary block (3 blank rows after last data row)
+    sum_row = max(last + 4, 8)
+    ws.cell(row=sum_row, column=1, value="Fleet Summary").font = Font(name="Arial", size=11, bold=True, color=DAILY_OPS_NAVY)
+    for c in range(1, 7):
+        ws.cell(row=sum_row, column=c).fill = sum_fill
+    ws.cell(row=sum_row, column=1).number_format = num_fmt_int
+
+    hdr_row = sum_row + 1
+    for col_i, label in [(1, "Total Vehicles"), (3, "Active Vehicles"), (5, "Total Dumpyard Trips"), (6, "Total Distance (km)")]:
+        cell = ws.cell(row=hdr_row, column=col_i, value=label)
+        cell.font = SEC_FONT
+        cell.alignment = Alignment(horizontal="center")
+        cell.border = BORDER
+
+    val_row = sum_row + 2
+    if last >= 4:
+        formulas = [
+            (1, f"=SUBTOTAL(102,C4:C{last})"),
+            (3, f"=SUMPRODUCT(SUBTOTAL(103,OFFSET(F4,ROW(F4:F{last})-ROW(F4),0))*(ISNUMBER(F4:F{last})*(F4:F{last}>0)))"),
+            (5, f"=SUBTOTAL(109,E4:E{last})"),
+            (6, f"=SUBTOTAL(109,F4:F{last})"),
+        ]
+    else:
+        formulas = [(1, 0), (3, 0), (5, 0), (6, 0)]
+    for col_i, val in formulas:
+        cell = ws.cell(row=val_row, column=col_i, value=val)
+        cell.font = Font(name="Arial", size=11, bold=True)
+        cell.number_format = num_fmt_int
+        cell.alignment = Alignment(horizontal="center")
+        cell.border = BORDER
+
+    note_row = sum_row + 3
+    ws.cell(row=note_row, column=1, value="Summary counts visible rows only. Red daily distance = more than 45 km.").font = Font(name="Arial", size=9, italic=True, color="595959")
+
+    # Colour key block
+    key_row = note_row + 2
+    ws.cell(row=key_row, column=1, value="Colour key").font = SEC_FONT
+    legend = [
+        ("Daily distance above 45 km", DAILY_OPS_DIST_RED, "9C0006"),
+        ("3 dumpyard trips", DAILY_OPS_TRIP_FILLS[3], "000000"),
+        ("2 dumpyard trips", DAILY_OPS_TRIP_FILLS[2], "000000"),
+        ("1 dumpyard trip", DAILY_OPS_TRIP_FILLS[1], "000000"),
+        ("0 dumpyard trips", DAILY_OPS_TRIP_FILLS[0], "000000"),
+    ]
+    for offset, (label, hex_color, font_color) in enumerate(legend, 1):
+        rr = key_row + offset
+        ws.merge_cells(start_row=rr, start_column=1, end_row=rr, end_column=3)
+        cell = ws.cell(row=rr, column=1, value=label)
+        cell.fill = PatternFill("solid", start_color=hex_color, end_color=hex_color)
+        cell.font = Font(name="Arial", size=10, color=font_color, bold=(hex_color == DAILY_OPS_DIST_RED))
+        cell.alignment = Alignment(horizontal="left", vertical="center")
+        for cc in range(1, 4):
+            ws.cell(row=rr, column=cc).border = BORDER
+
+    _widths(ws, {
+        "A": 7, "B": 11, "C": 11, "D": 28, "E": 11, "F": 12, "G": 13,
+        "H": 11, "I": 11, "J": 11, "K": 11, "L": 11, "M": 13,
+        "N": 11, "O": 11, "P": 11, "Q": 13, "R": 12, "S": 13, "T": 12, "U": 13,
+    })
+
+    # Sheet 2: Find Vehicle interactive lookup sheet
+    wf = wb.create_sheet("Find Vehicle")
+    wf.merge_cells("A1:B1")
+    wf["A1"] = "Find a Vehicle"
+    wf["A1"].fill = navy_fill
+    wf["A1"].font = Font(name="Arial", size=12, bold=True, color="FFFFFF")
+    wf["A1"].alignment = Alignment(horizontal="center", vertical="center")
+    wf.cell(row=1, column=2).fill = navy_fill
+    wf.row_dimensions[1].height = 24
+
+    lookup_end = max(last, 4)
+    wf["D1"] = f'=IFERROR(MATCH(IFERROR(VALUE(TRIM(SUBSTITUTE(UPPER($B$3),"HPL",""))),-1),\'Daily Operations\'!$C$4:$C${lookup_end},0),0)'
+    wf["D1"].font = Font(name="Arial", size=9, color="FFFFFF")
+
+    wf["A3"] = "Type vehicle number here"
+    wf["A3"].font = SEC_FONT
+    wf["B3"].fill = PatternFill("solid", start_color="FFF2CC", end_color="FFF2CC")
+    wf["B3"].border = BORDER
+    wf["B3"].font = Font(name="Arial", size=11, bold=True)
+    wf["B3"].alignment = Alignment(horizontal="center")
+
+    wf["A4"] = "Type 71 or HPL 71, then press Enter."
+    wf["A4"].font = Font(name="Arial", size=9, italic=True, color="595959")
+
+    wf["A5"] = '=IF($B$3="","Waiting for a number",IF($D$1=0,"Vehicle not found","Vehicle found"))'
+    wf["A5"].font = SEC_FONT
+
+    find_fields = [
+        ("Ward No.", "B", "00"),
+        ("HPL No.", "C", '"HPL "0'),
+        ("Driver Name", "D", None),
+        ("Dumpyard Trips", "E", None),
+        ("Daily (km)", "F", "#,##0"),
+        ("Monthly (km)", "G", "#,##0"),
+        ("Start Time", "H", "H:MM"),
+        ("End Time", "I", "H:MM"),
+        ("Trip 1 Start", "J", "H:MM"),
+        ("Trip 2 Start", "K", "H:MM"),
+        ("Trip 3 Start", "L", "H:MM"),
+        ("Time On Route", "M", '[H]"h "MM"m"'),
+        ("Points Assigned", "N", "#,##0"),
+        ("Points Covered", "O", "#,##0"),
+        ("Points Missed", "P", "#,##0"),
+        ("Points Covered (%)", "Q", "0.0"),
+        ("Route Length (km)", "R", "0.0"),
+        ("Route Covered (km)", "S", "0.0"),
+        ("Route Missed (km)", "T", "0.0"),
+        ("Route Covered (%)", "U", "0.0"),
+    ]
+    for offset, (label, col_letter, nfmt) in enumerate(find_fields, 6):
+        lc = wf.cell(row=offset, column=1, value=label)
+        lc.font = SEC_FONT
+        lc.border = BORDER
+        lc.fill = sum_fill
+        vc = wf.cell(
+            row=offset,
+            column=2,
+            value=f'=IF($D$1=0,"",IF(INDEX(\'Daily Operations\'!${col_letter}$4:${col_letter}${lookup_end},$D$1)="","-",INDEX(\'Daily Operations\'!${col_letter}$4:${col_letter}${lookup_end},$D$1)))',
+        )
+        vc.font = BODY_FONT
+        vc.border = BORDER
+        vc.alignment = Alignment(horizontal="center")
+        if nfmt:
+            vc.number_format = nfmt
+
+    _widths(wf, {"A": 26, "B": 26, "C": 4, "D": 6})
+
+    # Summary stats (numeric rows only)
+    numeric_trips = sum(x.trips for x in sorted_rows if isinstance(x.trips, int))
+    numeric_dist = sum(x.daily_km for x in sorted_rows if isinstance(x.daily_km, int))
+    active = sum(1 for x in sorted_rows if isinstance(x.daily_km, int) and x.daily_km > 0)
+    nd_count = sum(1 for x in sorted_rows if x.trips == "ND")
+
+    wb.save(path)
+    return {
+        "total": len(sorted_rows),
+        "active": active,
+        "total_trips": numeric_trips,
+        "total_dist": numeric_dist,
+        "nd_count": nd_count,
+    }

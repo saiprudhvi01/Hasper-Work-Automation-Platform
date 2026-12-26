@@ -16,7 +16,22 @@ SEL = {
     "login_button": os.environ.get("SEL_LOGIN_BUTTON") or 'form button.signin__submit',
     "live_fleet": os.environ.get("SEL_LIVE_FLEET") or "text=Live Fleet",
     "export_button": os.environ.get("SEL_EXPORT") or "text=Export",
+    "reports_menu": os.environ.get("SEL_REPORTS") or 'a:has-text("Reports"), button:has-text("Reports"), text=Reports',
+    "daily_ops_report": os.environ.get("SEL_DAILY_OPS_REPORT") or "",
+    "daily_ops_export": os.environ.get("SEL_DAILY_OPS_EXPORT") or "",
 }
+
+
+class ReportNotReadyError(RuntimeError):
+    """Raised when the Daily Vehicle Operations report is not yet available."""
+
+
+async def _login(page, user, password):
+    await page.goto(SITE_URL, wait_until="domcontentloaded")
+    await page.fill(SEL["email"], user)
+    await page.fill(SEL["password"], password)
+    await page.click(SEL["login_button"])
+    await page.wait_for_load_state("networkidle")
 
 
 async def download_live_fleet():
@@ -31,11 +46,7 @@ async def download_live_fleet():
         try:
             page = await browser.new_page(accept_downloads=True)
             page.set_default_timeout(60_000)
-            await page.goto(SITE_URL, wait_until="domcontentloaded")
-            await page.fill(SEL["email"], user)
-            await page.fill(SEL["password"], password)
-            await page.click(SEL["login_button"])
-            await page.wait_for_load_state("networkidle")
+            await _login(page, user, password)
             await page.click(SEL["live_fleet"])
             await page.wait_for_load_state("networkidle")
             async with page.expect_download() as dl_info:
@@ -43,6 +54,81 @@ async def download_live_fleet():
             download = await dl_info.value
             path = os.path.join(out_dir, download.suggested_filename)
             await download.save_as(path)
+        finally:
+            await browser.close()
+    return path
+
+
+async def download_daily_operations_report():
+    """Navigate to Reports and download Daily Vehicle Operations (Excel preferred, else PDF)."""
+    user = os.environ["SITE_USER"]
+    password = os.environ["SITE_PASSWORD"]
+    out_dir = tempfile.mkdtemp(prefix="fleet_")
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(
+            headless=True,
+            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+        )
+        try:
+            page = await browser.new_page(accept_downloads=True)
+            page.set_default_timeout(30_000)
+            await _login(page, user, password)
+            await page.locator(SEL["reports_menu"]).first.click()
+            await page.wait_for_load_state("networkidle")
+
+            # Optional intermediate click to open the Daily Operations report section/tab
+            if SEL["daily_ops_report"]:
+                loc = page.locator(SEL["daily_ops_report"]).first
+                if await loc.count() == 0:
+                    raise ReportNotReadyError("Daily Vehicle Operations report section not found yet.")
+                await loc.click()
+                await page.wait_for_load_state("networkidle")
+            else:
+                for candidate in [
+                    'text=/Daily\\s*(Vehicle)?\\s*Operations/i',
+                    'text=/Operations\\s*Report/i',
+                ]:
+                    loc = page.locator(candidate).first
+                    if await loc.count() > 0:
+                        try:
+                            if await loc.is_visible():
+                                await loc.click()
+                                await page.wait_for_load_state("networkidle")
+                                break
+                        except Exception:
+                            pass
+
+            # Try explicit export selector first, else prefer Excel/XLSX/CSV, then PDF, then generic Download/Export
+            export_candidates = [SEL["daily_ops_export"]] if SEL["daily_ops_export"] else [
+                'button:has-text("Excel"), a:has-text("Excel"), button:has-text("XLSX"), a:has-text("XLSX")',
+                'button:has-text("CSV"), a:has-text("CSV")',
+                'button:has-text("PDF"), a:has-text("PDF")',
+                'button:has-text("Download"), a:has-text("Download"), button:has-text("Export"), a:has-text("Export")',
+            ]
+            target_loc = None
+            for sel in export_candidates:
+                if not sel:
+                    continue
+                loc = page.locator(sel).first
+                if await loc.count() > 0:
+                    try:
+                        if await loc.is_visible() and await loc.is_enabled():
+                            target_loc = loc
+                            break
+                    except Exception:
+                        continue
+
+            if target_loc is None:
+                raise ReportNotReadyError("Daily Vehicle Operations export button not available yet under Reports.")
+
+            try:
+                async with page.expect_download(timeout=45_000) as dl_info:
+                    await target_loc.click()
+                download = await dl_info.value
+                path = os.path.join(out_dir, download.suggested_filename)
+                await download.save_as(path)
+            except Exception as exc:
+                raise ReportNotReadyError(f"Report download did not start yet: {exc}") from exc
         finally:
             await browser.close()
     return path
