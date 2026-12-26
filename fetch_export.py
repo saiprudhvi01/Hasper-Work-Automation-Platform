@@ -11,9 +11,9 @@ from playwright.async_api import async_playwright
 SITE_URL = os.environ.get("SITE_URL") or "https://gespl-hpleautos.com/"
 
 SEL = {
-    "email": os.environ.get("SEL_EMAIL") or 'input[type="email"], input[name="email"], input[name="username"]',
-    "password": os.environ.get("SEL_PASSWORD") or 'input[type="password"]',
-    "login_button": os.environ.get("SEL_LOGIN_BUTTON") or 'button[type="submit"], input[type="submit"]',
+    "email": os.environ.get("SEL_EMAIL") or 'form input[autocomplete="username"]',
+    "password": os.environ.get("SEL_PASSWORD") or 'form input[type="password"][autocomplete="current-password"]',
+    "login_button": os.environ.get("SEL_LOGIN_BUTTON") or 'form button.signin__submit',
     "live_fleet": os.environ.get("SEL_LIVE_FLEET") or "text=Live Fleet",
     "export_button": os.environ.get("SEL_EXPORT") or "text=Export",
 }
