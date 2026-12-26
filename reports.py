@@ -294,8 +294,23 @@ _DAILY_OPS_ALIASES = {
     "hpl": ("hpl no.", "hpl no", "hpl", "vehicle", "vehicle no.", "vehicle no"),
     "driver": ("driver name", "driver"),
     "trips": ("dumpyard trips", "dumpyard visits", "trips"),
-    "daily_km": ("daily (km)", "distance today (km)", "dist. today (km)", "daily km"),
-    "monthly_km": ("monthly (km)", "monthly km", "month (km)"),
+    "daily_km": (
+        "daily (km)", "daily km", "daily distance (km)", "daily distance",
+        "daily dist (km)", "daily dist. (km)", "daily dist",
+        "distance today (km)", "dist. today (km)", "dist today (km)",
+        "distance today", "today (km)", "today km", "today distance (km)",
+        "today distance", "today's distance (km)", "today's distance",
+        "today dist (km)", "today dist. (km)", "day (km)", "day km",
+        "day distance (km)", "distance (km)", "dist (km)", "dist. (km)",
+    ),
+    "monthly_km": (
+        "monthly (km)", "monthly km", "monthly distance (km)", "monthly distance",
+        "monthly dist (km)", "monthly dist. (km)", "monthly dist",
+        "month (km)", "month km", "month distance (km)", "month distance",
+        "month dist (km)", "month dist. (km)",
+        "mtd (km)", "mtd km", "mtd distance (km)", "mtd distance",
+        "cumulative (km)", "cumulative km", "total monthly (km)",
+    ),
     "start_time": ("start time", "start"),
     "end_time": ("end time", "end"),
     "trip1": ("trip 1 start", "trip 1"),
@@ -317,6 +332,13 @@ def _norm_header(h):
     return re.sub(r"\s+", " ", str(h or "").strip().lower())
 
 
+def _norm_key(h):
+    """Aggressive header key: lowercase, remove punctuation/extra spaces."""
+    s = str(h or "").lower().replace("\n", " ").replace("\r", " ")
+    s = re.sub(r"[^a-z0-9]+", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
 def _is_nd(val):
     if val is None or (isinstance(val, float) and pd.isna(val)):
         return False
@@ -335,7 +357,7 @@ def _parse_int_or_nd(val):
         return "ND"
     if _is_blank(val):
         return None
-    s = str(val).replace(",", "").strip()
+    s = re.sub(r"(?i)\s*km\s*$", "", str(val).replace(",", "").strip())
     try:
         return int(round(float(s)))
     except ValueError:
@@ -347,7 +369,7 @@ def _parse_float_or_nd(val):
         return "ND"
     if _is_blank(val):
         return None
-    s = str(val).replace(",", "").replace("%", "").strip()
+    s = re.sub(r"(?i)\s*km\s*$", "", str(val).replace(",", "").replace("%", "").strip())
     try:
         return float(s)
     except ValueError:
@@ -453,13 +475,59 @@ def load_daily_operations(path):
     hdr_idx = _find_header_row(rows)
     if hdr_idx is None:
         raise KeyError("Could not locate Daily Operations header row (expected Ward No. and HPL No. columns)")
-    headers = [_norm_header(c) for c in rows[hdr_idx]]
+    headers_raw = [str(c or "").replace("\n", " ").strip() for c in rows[hdr_idx]]
+    headers = [_norm_header(c) for c in headers_raw]
+    headers_key = [_norm_key(c) for c in headers_raw]
     col_map = {}
+    used_indices = set()
+    # Pass 1: exact normalized match
     for key, aliases in _DAILY_OPS_ALIASES.items():
         for alias in aliases:
             if alias in headers:
-                col_map[key] = headers.index(alias)
-                break
+                idx = headers.index(alias)
+                if idx not in used_indices:
+                    col_map[key] = idx
+                    used_indices.add(idx)
+                    break
+    # Pass 2: punctuation-insensitive match (handles "Daily(km)", "Daily\nDist. (km)", etc.)
+    for key, aliases in _DAILY_OPS_ALIASES.items():
+        if key in col_map:
+            continue
+        alias_keys = [_norm_key(a) for a in aliases]
+        for ak in alias_keys:
+            if ak in headers_key:
+                idx = headers_key.index(ak)
+                if idx not in used_indices:
+                    col_map[key] = idx
+                    used_indices.add(idx)
+                    break
+    # Pass 3: keyword fallback specifically for Daily / Monthly km columns
+    def _fallback_find(key, must_any, prefer_any=("km", "dist")):
+        if key in col_map:
+            return
+        candidates = []
+        for idx, hk in enumerate(headers_key):
+            if idx in used_indices or not hk:
+                continue
+            if any(bad in hk for bad in ("route", "point", "trip", "time", "start", "end", "pct")):
+                continue
+            if any(tok in hk for tok in must_any):
+                score = 1 if any(p in hk for p in prefer_any) else 0
+                candidates.append((score, idx))
+        if candidates:
+            candidates.sort(key=lambda t: (-t[0], t[1]))
+            idx = candidates[0][1]
+            col_map[key] = idx
+            used_indices.add(idx)
+
+    _fallback_find("daily_km", ("daily", "today", "day"))
+    _fallback_find("monthly_km", ("month", "mtd", "cumul"))
+
+    print(f"[daily_ops] source headers: {headers_raw}")
+    print(f"[daily_ops] matched columns: { {k: headers_raw[v] for k, v in col_map.items()} }")
+    unmatched = [k for k in ("daily_km", "monthly_km") if k not in col_map]
+    if unmatched:
+        print(f"[daily_ops] WARNING unmatched columns: {unmatched}")
     if "hpl" not in col_map:
         raise KeyError("Missing required HPL No. / Vehicle column in Daily Operations export")
 
@@ -507,7 +575,10 @@ def load_daily_operations(path):
         })
 
     cols = list(_DAILY_OPS_ALIASES.keys())
-    return pd.DataFrame(records, columns=cols)
+    out_df = pd.DataFrame(records, columns=cols)
+    out_df.attrs["source_headers"] = headers_raw
+    out_df.attrs["missing_keys"] = [k for k in ("daily_km", "monthly_km") if k not in col_map]
+    return out_df
 
 
 def _daily_ops_sort_key(rec):

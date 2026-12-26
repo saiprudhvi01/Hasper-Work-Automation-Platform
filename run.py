@@ -112,6 +112,14 @@ def _run_daily_ops_job(csv_override, stamp, report_date_str, out):
         df = reports.load_daily_operations(export)
         stats = reports.build_daily_operations_report(df, report_date_str, out_xlsx)
         nd_note = f", No data (ND): {stats['nd_count']}" if stats["nd_count"] else ""
+        missing_keys = df.attrs.get("missing_keys") or []
+        warn_html = ""
+        if missing_keys:
+            src_hdrs = ", ".join(h for h in df.attrs.get("source_headers", []) if h)
+            warn_html = (
+                f"<p style='color:#9C0006'><b>Note:</b> Could not match columns {missing_keys} "
+                f"in source file. Source headers were: <code>{src_hdrs}</code></p>"
+            )
         body = (
             f"<p><b>Guntur Municipal Corporation \u2013 Daily Vehicle Operations Report</b></p>"
             f"<p>Report date: {report_date_str} (generated {stamp} IST)</p>"
@@ -121,6 +129,7 @@ def _run_daily_ops_job(csv_override, stamp, report_date_str, out):
             f"<li>Total dumpyard trips: {stats['total_trips']}</li>"
             f"<li>Total distance: {stats['total_dist']:,} km{nd_note}</li>"
             f"</ul>"
+            f"{warn_html}"
             f"<p>Includes the interactive <b>Find Vehicle</b> sheet and exact colour coding.</p>"
         )
         return (
