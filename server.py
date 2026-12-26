@@ -1,0 +1,479 @@
+"""Web dashboard and built-in IST scheduler for Render Free Tier.
+
+Run on Render with:
+  gunicorn server:app --workers 1 --threads 4 --timeout 180 --bind 0.0.0.0:$PORT
+
+Important: Keep --workers 1 so only one scheduler runs and Playwright never
+runs two Chromium browsers simultaneously inside Render's 512 MB free tier.
+"""
+import atexit
+import datetime as dt
+import hmac
+import os
+import secrets
+import threading
+from collections import deque
+from zoneinfo import ZoneInfo
+
+from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.cron import CronTrigger
+from flask import Flask, jsonify, redirect, render_template_string, request, session, url_for
+
+import run as fleet_run
+
+IST = ZoneInfo("Asia/Kolkata")
+DASHBOARD_PASSWORD = os.environ.get("DASHBOARD_PASSWORD", "")
+AUTO_SCHEDULE = (os.environ.get("AUTO_SCHEDULE", "true").strip().lower() not in ("0", "false", "no"))
+
+JOB_META = [
+    {
+        "id": "status_0940",
+        "title": "Fleet Status",
+        "desc": "Running, Finished, and Remaining vehicles in one Excel report.",
+        "schedule_label": "Daily at 09:40 IST",
+        "cron": {"hour": 9, "minute": 40},
+    },
+    {
+        "id": "charge_check",
+        "title": "Low Charge Alert",
+        "desc": "Checks battery charge and emails only if any vehicle is below threshold.",
+        "schedule_label": "09:00, 10:00, 11:00, 12:00 IST",
+        "cron": {"hour": "9-12", "minute": 0},
+    },
+    {
+        "id": "finished_1200",
+        "title": "Finished Vehicles",
+        "desc": "All finished vehicles sorted by distance with colour coding.",
+        "schedule_label": "Daily at 12:00 IST",
+        "cron": {"hour": 12, "minute": 0},
+    },
+    {
+        "id": "pending_1500",
+        "title": "Pending Vehicles",
+        "desc": "Vehicles not dispatched or with no signal today.",
+        "schedule_label": "Daily at 15:00 IST",
+        "cron": {"hour": 15, "minute": 0},
+    },
+    {
+        "id": "distance_1530",
+        "title": "Trips & Distance",
+        "desc": "All vehicles sorted by dumpyard trips (most to least), then distance.",
+        "schedule_label": "Daily at 15:30 IST",
+        "cron": {"hour": 15, "minute": 30},
+    },
+]
+JOB_BY_ID = {j["id"]: j for j in JOB_META}
+
+app = Flask(__name__)
+app.secret_key = os.environ.get("FLASK_SECRET_KEY") or secrets.token_hex(32)
+
+_job_lock = threading.Lock()
+_state_lock = threading.Lock()
+_current_job = None
+_history = deque(maxlen=30)
+_scheduler = None
+
+
+def _now_str():
+    return dt.datetime.now(IST).strftime("%d %b %Y %H:%M:%S IST")
+
+
+def _record_start(job_id, trigger):
+    global _current_job
+    with _state_lock:
+        _current_job = {
+            "job": job_id,
+            "title": JOB_BY_ID[job_id]["title"],
+            "trigger": trigger,
+            "started_at": _now_str(),
+        }
+
+
+def _record_finish(job_id, trigger, started_at, status, message):
+    global _current_job
+    with _state_lock:
+        _current_job = None
+        _history.appendleft({
+            "job": job_id,
+            "title": JOB_BY_ID[job_id]["title"],
+            "trigger": trigger,
+            "started_at": started_at,
+            "finished_at": _now_str(),
+            "status": status,
+            "message": message,
+        })
+
+
+def _run_job_sync(job_id, trigger="manual"):
+    if not _job_lock.acquire(blocking=False):
+        return False, "Another report job is already running. Please wait."
+    started_at = _now_str()
+    _record_start(job_id, trigger)
+    try:
+        res = fleet_run.execute_job(job_id)
+        _record_finish(job_id, trigger, started_at, res["status"], res["message"])
+        return True, res["message"]
+    except Exception as exc:
+        _record_finish(job_id, trigger, started_at, "error", str(exc) or exc.__class__.__name__)
+        return False, str(exc)
+    finally:
+        _job_lock.release()
+
+
+def _start_job_async(job_id, trigger="manual"):
+    if not _job_lock.acquire(blocking=False):
+        return False, "Another report job is already running. Please wait."
+    started_at = _now_str()
+    _record_start(job_id, trigger)
+
+    def _worker():
+        try:
+            res = fleet_run.execute_job(job_id)
+            _record_finish(job_id, trigger, started_at, res["status"], res["message"])
+        except Exception as exc:
+            _record_finish(job_id, trigger, started_at, "error", str(exc) or exc.__class__.__name__)
+        finally:
+            _job_lock.release()
+
+    threading.Thread(target=_worker, daemon=True, name=f"job-{job_id}").start()
+    return True, f"Started '{JOB_BY_ID[job_id]['title']}'."
+
+
+def start_scheduler():
+    global _scheduler
+    if _scheduler is not None or not AUTO_SCHEDULE:
+        return _scheduler
+    sched = BackgroundScheduler(timezone=IST)
+    for meta in JOB_META:
+        sched.add_job(
+            func=_run_job_sync,
+            trigger=CronTrigger(timezone=IST, **meta["cron"]),
+            args=[meta["id"], "auto"],
+            id=meta["id"],
+            name=meta["title"],
+            replace_existing=True,
+            coalesce=True,
+            max_instances=1,
+            misfire_grace_time=300,
+        )
+    sched.start()
+    atexit.register(lambda: sched.shutdown(wait=False) if sched.running else None)
+    _scheduler = sched
+    return sched
+
+
+def _next_runs():
+    out = {}
+    if _scheduler and _scheduler.running:
+        for job in _scheduler.get_jobs():
+            nxt = job.next_run_time
+            out[job.id] = nxt.astimezone(IST).strftime("%d %b %Y %H:%M IST") if nxt else "—"
+    return out
+
+
+def _api_key_valid():
+    if not DASHBOARD_PASSWORD:
+        return False
+    provided = request.headers.get("X-API-Key") or request.args.get("key") or ""
+    return bool(provided) and hmac.compare_digest(provided, DASHBOARD_PASSWORD)
+
+
+def _is_authenticated():
+    if not DASHBOARD_PASSWORD:
+        return True
+    return bool(session.get("authed")) or _api_key_valid()
+
+
+def _require_auth_json():
+    if not _is_authenticated():
+        return jsonify({"error": "Unauthorized. Sign in or pass X-API-Key / ?key=."}), 401
+    return None
+
+
+@app.route("/health")
+def health():
+    return jsonify({
+        "status": "ok",
+        "scheduler_running": bool(_scheduler and _scheduler.running),
+        "auto_schedule": AUTO_SCHEDULE,
+        "time_ist": _now_str(),
+    })
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if not DASHBOARD_PASSWORD:
+        return redirect(url_for("index"))
+    error = None
+    if request.method == "POST":
+        pwd = request.form.get("password", "")
+        if hmac.compare_digest(pwd, DASHBOARD_PASSWORD):
+            session["authed"] = True
+            return redirect(url_for("index"))
+        error = "Incorrect password."
+    return render_template_string(LOGIN_HTML, error=error)
+
+
+@app.route("/logout")
+def logout():
+    session.clear()
+    return redirect(url_for("login" if DASHBOARD_PASSWORD else "index"))
+
+
+@app.route("/")
+def index():
+    if DASHBOARD_PASSWORD and not _is_authenticated():
+        return redirect(url_for("login"))
+    return render_template_string(
+        DASHBOARD_HTML,
+        jobs=JOB_META,
+        next_runs=_next_runs(),
+        auth_enabled=bool(DASHBOARD_PASSWORD),
+        auto_schedule=AUTO_SCHEDULE,
+        threshold=os.environ.get("CHARGE_THRESHOLD", "35"),
+        recipient=os.environ.get("REPORT_TO_EMAIL") or "not configured",
+    )
+
+
+@app.route("/api/status")
+def api_status():
+    err = _require_auth_json()
+    if err:
+        return err
+    with _state_lock:
+        current = dict(_current_job) if _current_job else None
+        history = list(_history)
+    return jsonify({
+        "time_ist": _now_str(),
+        "scheduler_running": bool(_scheduler and _scheduler.running),
+        "auto_schedule": AUTO_SCHEDULE,
+        "current_job": current,
+        "next_runs": _next_runs(),
+        "history": history,
+    })
+
+
+@app.route("/api/trigger/<job_id>", methods=["POST", "GET"])
+def api_trigger(job_id):
+    if request.method == "GET" and not _api_key_valid():
+        if DASHBOARD_PASSWORD:
+            return jsonify({"error": "GET trigger requires ?key=DASHBOARD_PASSWORD or X-API-Key header."}), 401
+        return jsonify({"error": "Use POST to trigger jobs from the dashboard."}), 405
+    err = _require_auth_json()
+    if err:
+        return err
+    if job_id not in JOB_BY_ID:
+        return jsonify({"error": f"Unknown job '{job_id}'", "valid_jobs": list(JOB_BY_ID.keys())}), 404
+    trigger = "external" if request.method == "GET" else "manual"
+    started, message = _start_job_async(job_id, trigger=trigger)
+    code = 202 if started else 409
+    return jsonify({"started": started, "job": job_id, "message": message}), code
+
+
+LOGIN_HTML = """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Fleet Reports — Sign In</title>
+  <style>
+    body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:#0f172a; color:#e2e8f0; display:grid; place-items:center; min-height:100vh; }
+    .box { width:100%; max-width:360px; background:#1e293b; border:1px solid #334155; border-radius:12px; padding:28px; box-shadow:0 12px 32px rgba(0,0,0,.35); }
+    h1 { margin:0 0 8px; font-size:20px; }
+    p { margin:0 0 20px; color:#94a3b8; font-size:14px; }
+    input { width:100%; box-sizing:border-box; padding:10px 12px; border-radius:8px; border:1px solid #475569; background:#0f172a; color:#f8fafc; font-size:15px; margin-bottom:14px; }
+    button { width:100%; padding:10px; border:0; border-radius:8px; background:#2563eb; color:#fff; font-weight:600; font-size:15px; cursor:pointer; }
+    button:hover { background:#1d4ed8; }
+    .err { background:#7f1d1d; color:#fecaca; padding:8px 10px; border-radius:6px; font-size:13px; margin-bottom:12px; }
+  </style>
+</head>
+<body>
+  <form class="box" method="post">
+    <h1>Fleet Reports</h1>
+    <p>Enter your dashboard password to continue.</p>
+    {% if error %}<div class="err">{{ error }}</div>{% endif %}
+    <input type="password" name="password" placeholder="Dashboard password" required autofocus>
+    <button type="submit">Sign In</button>
+  </form>
+</body>
+</html>"""
+
+DASHBOARD_HTML = """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Fleet Reports Control Panel</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:#0f172a; color:#e2e8f0; }
+    .wrap { max-width:980px; margin:0 auto; padding:24px 16px 48px; }
+    header { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; margin-bottom:20px; }
+    h1 { margin:0; font-size:24px; }
+    .sub { color:#94a3b8; font-size:13px; margin-top:4px; }
+    .pill { display:inline-flex; align-items:center; gap:6px; padding:6px 12px; border-radius:999px; font-size:12px; font-weight:600; background:#1e293b; border:1px solid #334155; }
+    .dot { width:8px; height:8px; border-radius:50%; background:#22c55e; }
+    .dot.off { background:#ef4444; }
+    .dot.busy { background:#f59e0b; animation:pulse 1s infinite; }
+    @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.4} }
+    .banner { padding:10px 14px; border-radius:8px; font-size:13px; margin-bottom:16px; }
+    .banner.warn { background:#451a03; border:1px solid #92400e; color:#fde68a; }
+    .banner.info { background:#172554; border:1px solid #1d4ed8; color:#bfdbfe; }
+    .banner.busy { background:#422006; border:1px solid #a16207; color:#fef08a; display:none; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:14px; margin-bottom:28px; }
+    .card { background:#1e293b; border:1px solid #334155; border-radius:12px; padding:18px; display:flex; flex-direction:column; gap:10px; }
+    .card h2 { margin:0; font-size:16px; }
+    .card p { margin:0; font-size:13px; color:#94a3b8; flex:1; }
+    .meta { font-size:12px; color:#cbd5e1; background:#0f172a; padding:8px 10px; border-radius:8px; line-height:1.5; }
+    button.send { border:0; border-radius:8px; padding:10px 14px; background:#2563eb; color:#fff; font-weight:600; font-size:14px; cursor:pointer; }
+    button.send:hover:not(:disabled) { background:#1d4ed8; }
+    button.send:disabled { background:#334155; color:#94a3b8; cursor:not-allowed; }
+    .panel { background:#1e293b; border:1px solid #334155; border-radius:12px; overflow:hidden; }
+    .panel-head { padding:14px 18px; border-bottom:1px solid #334155; display:flex; justify-content:space-between; align-items:center; }
+    .panel-head h3 { margin:0; font-size:15px; }
+    table { width:100%; border-collapse:collapse; font-size:13px; }
+    th, td { padding:10px 14px; text-align:left; border-bottom:1px solid #334155; vertical-align:top; }
+    th { color:#94a3b8; font-weight:600; font-size:12px; }
+    tr:last-child td { border-bottom:0; }
+    .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:700; text-transform:uppercase; }
+    .badge.ok { background:#064e3b; color:#6ee7b7; }
+    .badge.skipped { background:#1e3a5f; color:#93c5fd; }
+    .badge.error { background:#7f1d1d; color:#fca5a5; }
+    .empty { color:#64748b; padding:18px; text-align:center; font-size:13px; }
+    a.logout { color:#94a3b8; font-size:12px; text-decoration:none; margin-left:10px; }
+    a.logout:hover { color:#fff; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>Fleet Reports Control Panel</h1>
+        <div class="sub">Sending to: <strong>{{ recipient }}</strong> &middot; Charge threshold: <strong>{{ threshold }}%</strong></div>
+      </div>
+      <div>
+        <span class="pill" id="sched-pill"><span class="dot {% if not auto_schedule %}off{% endif %}" id="sched-dot"></span><span id="sched-text">Loading...</span></span>
+        {% if auth_enabled %}<a class="logout" href="/logout">Sign out</a>{% endif %}
+      </div>
+    </header>
+
+    {% if not auth_enabled %}
+      <div class="banner warn">Tip: Set <code>DASHBOARD_PASSWORD</code> in Render Environment variables to lock this dashboard and enable authenticated external triggers.</div>
+    {% endif %}
+
+    <div class="banner info" id="toast" style="display:none;"></div>
+    <div class="banner busy" id="running-banner"></div>
+
+    <div class="grid">
+      {% for j in jobs %}
+      <div class="card">
+        <h2>{{ j.title }}</h2>
+        <p>{{ j.desc }}</p>
+        <div class="meta">
+          <div>Schedule: <strong>{{ j.schedule_label }}</strong></div>
+          <div>Next auto run: <span data-next="{{ j.id }}">{{ next_runs.get(j.id, 'Off') }}</span></div>
+        </div>
+        <button class="send" data-job="{{ j.id }}" onclick="triggerJob('{{ j.id }}')">Send Report Now</button>
+      </div>
+      {% endfor %}
+    </div>
+
+    <div class="panel">
+      <div class="panel-head">
+        <h3>Recent Runs</h3>
+        <span class="sub" id="clock"></span>
+      </div>
+      <div id="history-wrap">
+        <div class="empty">No runs yet since server start.</div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let busy = false;
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+    function showToast(msg, isErr=false) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.className = 'banner ' + (isErr ? 'warn' : 'info');
+      el.style.display = 'block';
+    }
+    function setButtonsDisabled(disabled) {
+      document.querySelectorAll('button.send').forEach(b => b.disabled = disabled);
+    }
+    async function triggerJob(jobId) {
+      setButtonsDisabled(true);
+      try {
+        const res = await fetch('/api/trigger/' + encodeURIComponent(jobId), { method: 'POST' });
+        const data = await res.json();
+        showToast(data.message || data.error || 'Request sent.', !res.ok);
+        await refresh();
+      } catch (e) {
+        showToast('Network error: ' + e.message, true);
+        setButtonsDisabled(false);
+      }
+    }
+    async function refresh() {
+      try {
+        const res = await fetch('/api/status');
+        if (res.status === 401) { window.location = '/login'; return; }
+        const data = await res.json();
+        document.getElementById('clock').textContent = data.time_ist;
+        const dot = document.getElementById('sched-dot');
+        const stext = document.getElementById('sched-text');
+        const runningBanner = document.getElementById('running-banner');
+
+        if (data.current_job) {
+          busy = true;
+          dot.className = 'dot busy';
+          stext.textContent = 'Running: ' + data.current_job.title;
+          runningBanner.style.display = 'block';
+          runningBanner.textContent = `Running "${data.current_job.title}" (${data.current_job.trigger}) — started ${data.current_job.started_at}...`;
+          setButtonsDisabled(true);
+        } else {
+          busy = false;
+          dot.className = data.scheduler_running ? 'dot' : 'dot off';
+          stext.textContent = data.scheduler_running ? 'Auto-Schedule Active' : 'Auto-Schedule Off';
+          runningBanner.style.display = 'none';
+          setButtonsDisabled(false);
+        }
+
+        for (const [id, next] of Object.entries(data.next_runs || {})) {
+          const el = document.querySelector(`[data-next="${id}"]`);
+          if (el) el.textContent = next;
+        }
+
+        const hw = document.getElementById('history-wrap');
+        if (!data.history || !data.history.length) {
+          hw.innerHTML = '<div class="empty">No runs yet since server start.</div>';
+        } else {
+          const rows = data.history.map(h => `
+            <tr>
+              <td>${esc(h.finished_at)}</td>
+              <td><strong>${esc(h.title)}</strong></td>
+              <td>${esc(h.trigger)}</td>
+              <td><span class="badge ${esc(h.status)}">${esc(h.status)}</span></td>
+              <td>${esc(h.message)}</td>
+            </tr>`).join('');
+          hw.innerHTML = `<table><thead><tr><th>Finished</th><th>Report</th><th>Trigger</th><th>Status</th><th>Details</th></tr></thead><tbody>${rows}</tbody></table>`;
+        }
+      } catch (e) {
+        console.error(e);
+      }
+    }
+    refresh();
+    setInterval(() => refresh(), 3000);
+  </script>
+</body>
+</html>"""
+
+
+if not os.environ.get("DISABLE_SCHEDULER"):
+    start_scheduler()
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", "5000"))
+    app.run(host="0.0.0.0", port=port, use_reloader=False)

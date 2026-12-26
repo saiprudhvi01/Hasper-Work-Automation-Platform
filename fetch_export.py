@@ -24,20 +24,25 @@ async def download_live_fleet():
     password = os.environ["SITE_PASSWORD"]
     out_dir = tempfile.mkdtemp(prefix="fleet_")
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True, args=["--no-sandbox"])
-        page = await browser.new_page(accept_downloads=True)
-        page.set_default_timeout(60_000)
-        await page.goto(SITE_URL, wait_until="domcontentloaded")
-        await page.fill(SEL["email"], user)
-        await page.fill(SEL["password"], password)
-        await page.click(SEL["login_button"])
-        await page.wait_for_load_state("networkidle")
-        await page.click(SEL["live_fleet"])
-        await page.wait_for_load_state("networkidle")
-        async with page.expect_download() as dl_info:
-            await page.click(SEL["export_button"])
-        download = await dl_info.value
-        path = os.path.join(out_dir, download.suggested_filename)
-        await download.save_as(path)
-        await browser.close()
+        browser = await p.chromium.launch(
+            headless=True,
+            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+        )
+        try:
+            page = await browser.new_page(accept_downloads=True)
+            page.set_default_timeout(60_000)
+            await page.goto(SITE_URL, wait_until="domcontentloaded")
+            await page.fill(SEL["email"], user)
+            await page.fill(SEL["password"], password)
+            await page.click(SEL["login_button"])
+            await page.wait_for_load_state("networkidle")
+            await page.click(SEL["live_fleet"])
+            await page.wait_for_load_state("networkidle")
+            async with page.expect_download() as dl_info:
+                await page.click(SEL["export_button"])
+            download = await dl_info.value
+            path = os.path.join(out_dir, download.suggested_filename)
+            await download.save_as(path)
+        finally:
+            await browser.close()
     return path

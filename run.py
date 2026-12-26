@@ -14,6 +14,7 @@ import argparse
 import asyncio
 import datetime as dt
 import os
+import shutil
 import sys
 import tempfile
 import traceback
@@ -96,6 +97,57 @@ JOBS = {
 }
 
 
+def execute_job(job_name, csv_override=None, dry_run=False, notify_error=True):
+    """Run one report job and return a structured result dict."""
+    if job_name not in JOBS:
+        raise ValueError(f"Unknown job: {job_name}")
+    report_to = os.environ.get("REPORT_TO_EMAIL", "")
+    now = now_ist()
+    stamp = now.strftime("%d %b %Y %H:%M")
+    out = tempfile.mkdtemp(prefix="report_")
+    downloaded_dir = None
+    try:
+        export = get_export(csv_override)
+        if not csv_override and export:
+            downloaded_dir = os.path.dirname(export)
+        df = reports.load_fleet(export)
+        result = JOBS[job_name](df, stamp, out)
+        if result is None:
+            msg = f"[{stamp}] {job_name}: nothing to send (no vehicle below {CHARGE_THRESHOLD}%)"
+            print(msg)
+            return {"status": "skipped", "job": job_name, "stamp": stamp, "message": msg}
+        subject, html, attachments = result
+        if dry_run:
+            saved = []
+            for p, n in attachments:
+                dest = os.path.join(os.getcwd(), n)
+                shutil.move(p, dest)
+                saved.append(n)
+                print("saved", n)
+            msg = f"[dry-run] would email {report_to}: {subject}; files: {saved}"
+            print(msg)
+            return {"status": "ok", "job": job_name, "stamp": stamp, "subject": subject, "message": msg}
+        if not report_to:
+            raise ValueError("REPORT_TO_EMAIL environment variable is not set")
+        msg_id = send_email(subject, html, report_to, attachments)
+        msg = f"Sent '{subject}' to {report_to} (messageId {msg_id})"
+        print(f"[{stamp}] {msg}")
+        return {"status": "ok", "job": job_name, "stamp": stamp, "subject": subject, "message_id": msg_id, "message": msg}
+    except Exception:
+        err = traceback.format_exc()
+        print(err, file=sys.stderr)
+        if notify_error and not dry_run and report_to and os.environ.get("BREVO_API_KEY"):
+            try:
+                send_email(f"ERROR: {job_name} failed at {stamp}", f"<pre>{err}</pre>", report_to)
+            except Exception:
+                pass
+        raise
+    finally:
+        shutil.rmtree(out, ignore_errors=True)
+        if downloaded_dir and os.path.basename(downloaded_dir).startswith("fleet_"):
+            shutil.rmtree(downloaded_dir, ignore_errors=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--job", required=True, choices=JOBS.keys())
@@ -103,33 +155,9 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="build files but do not send email")
     args = ap.parse_args()
 
-    now = now_ist()
-    stamp = now.strftime("%d %b %Y %H:%M")
-    out = tempfile.mkdtemp(prefix="report_")
     try:
-        export = get_export(args.csv)
-        df = reports.load_fleet(export)
-        result = JOBS[args.job](df, stamp, out)
-        if result is None:
-            print(f"[{stamp}] {args.job}: nothing to send")
-            return
-        subject, html, attachments = result
-        if args.dry_run:
-            print(f"[dry-run] would email {REPORT_TO}: {subject}; files: {[n for _, n in attachments]}")
-            for p, n in attachments:
-                os.replace(p, os.path.join(os.getcwd(), n))
-                print("saved", n)
-            return
-        msg_id = send_email(subject, html, REPORT_TO, attachments)
-        print(f"[{stamp}] sent {subject} (messageId {msg_id})")
-    except Exception as exc:
-        err = traceback.format_exc()
-        print(err, file=sys.stderr)
-        if not args.dry_run and REPORT_TO and os.environ.get("BREVO_API_KEY"):
-            try:
-                send_email(f"ERROR: {args.job} failed at {stamp}", f"<pre>{err}</pre>", REPORT_TO)
-            except Exception:
-                pass
+        execute_job(args.job, csv_override=args.csv, dry_run=args.dry_run)
+    except Exception:
         sys.exit(1)
 
 
