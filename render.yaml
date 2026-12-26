@@ -10,6 +10,8 @@ services:
     startCommand: gunicorn server:app --workers 1 --threads 4 --timeout 180 --bind 0.0.0.0:$PORT
     healthCheckPath: /health
     envVars:
+      - key: PYTHON_VERSION
+        value: "3.11.10"
       - key: SITE_URL
         value: https://gespl-hpleautos.com/
       - key: SITE_USER
