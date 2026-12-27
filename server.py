@@ -15,10 +15,12 @@ import secrets
 import shutil
 import tempfile
 import threading
+import urllib.parse
 from collections import deque
 from zoneinfo import ZoneInfo
 
 import openpyxl
+import requests
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from flask import Flask, jsonify, redirect, render_template_string, request, send_file, session, url_for
@@ -286,6 +288,113 @@ def login():
             return redirect(url_for("index"))
         error = "Incorrect password."
     return render_template_string(LOGIN_HTML, error=error)
+
+
+def _oauth_redirect_uri():
+    explicit = (os.environ.get("GMAIL_REDIRECT_URI") or "").strip()
+    if explicit:
+        return explicit
+    scheme = request.headers.get("X-Forwarded-Proto", request.scheme).split(",")[0].strip()
+    if request.host.endswith(".onrender.com"):
+        scheme = "https"
+    return f"{scheme}://{request.host}/oauth2callback"
+
+
+@app.route("/auth/google")
+def auth_google():
+    if DASHBOARD_PASSWORD and not _is_authenticated():
+        return redirect(url_for("login"))
+    client_id = (os.environ.get("GMAIL_CLIENT_ID") or "").strip()
+    client_secret = (os.environ.get("GMAIL_CLIENT_SECRET") or "").strip()
+    if not client_id or not client_secret:
+        return (
+            "<h2>Missing Google OAuth credentials</h2>"
+            "<p>Add <code>GMAIL_CLIENT_ID</code> and <code>GMAIL_CLIENT_SECRET</code> in "
+            "Render &rarr; Environment first, then open <code>/auth/google</code> again.</p>"
+            "<p><a href='/'>&larr; Back to dashboard</a></p>",
+            400,
+        )
+    state = secrets.token_urlsafe(24)
+    session["oauth_state"] = state
+    redirect_uri = _oauth_redirect_uri()
+    params = {
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "response_type": "code",
+        "scope": "https://www.googleapis.com/auth/gmail.send",
+        "access_type": "offline",
+        "prompt": "consent",
+        "state": state,
+    }
+    return redirect("https://accounts.google.com/o/oauth2/v2/auth?" + urllib.parse.urlencode(params))
+
+
+@app.route("/oauth2callback")
+def oauth2callback():
+    if DASHBOARD_PASSWORD and not _is_authenticated():
+        return redirect(url_for("login"))
+    expected_state = session.pop("oauth_state", "")
+    got_state = request.args.get("state", "")
+    if not expected_state or not got_state or not hmac.compare_digest(expected_state, got_state):
+        return (
+            "<h2>Invalid OAuth state</h2>"
+            "<p>Please start again from <a href='/auth/google'>/auth/google</a>.</p>",
+            400,
+        )
+    err = request.args.get("error")
+    if err:
+        return f"<h2>Google OAuth Error</h2><p>{err}</p><p><a href='/'>&larr; Back</a></p>", 400
+    code = request.args.get("code", "")
+    if not code:
+        return "<h2>Missing authorization code</h2><p><a href='/auth/google'>Try again</a></p>", 400
+
+    redirect_uri = _oauth_redirect_uri()
+    r = requests.post(
+        "https://oauth2.googleapis.com/token",
+        data={
+            "client_id": os.environ["GMAIL_CLIENT_ID"].strip(),
+            "client_secret": os.environ["GMAIL_CLIENT_SECRET"].strip(),
+            "code": code,
+            "grant_type": "authorization_code",
+            "redirect_uri": redirect_uri,
+        },
+        timeout=30,
+    )
+    if r.status_code >= 300:
+        return (
+            f"<h2>Token exchange failed ({r.status_code})</h2>"
+            f"<pre>{r.text}</pre><p>Redirect URI used: <code>{redirect_uri}</code></p>",
+            400,
+        )
+    refresh_token = r.json().get("refresh_token")
+    if not refresh_token:
+        return (
+            "<h2>No refresh_token returned</h2>"
+            "<p>Make sure you approved consent, then retry <a href='/auth/google'>/auth/google</a>.</p>",
+            400,
+        )
+    # Apply immediately in this running process, and show value to persist in Render Environment
+    os.environ["GMAIL_REFRESH_TOKEN"] = refresh_token
+    os.environ["EMAIL_PROVIDER"] = "gmail"
+    return render_template_string(
+        """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Gmail Connected</title>
+<style>
+  body { font-family:system-ui,sans-serif; background:#0f172a; color:#e2e8f0; margin:0; padding:24px; }
+  .box { max-width:720px; margin:24px auto; background:#1e293b; border:1px solid #334155; border-radius:12px; padding:24px; }
+  pre { background:#0f172a; padding:12px; border-radius:8px; overflow-x:auto; color:#86efac; border:1px solid #16a34a; }
+  a { color:#7dd3fc; }
+</style></head>
+<body><div class="box">
+  <h2>Gmail API Connected!</h2>
+  <p>Gmail sending is <strong>active right now</strong>. To keep it saved across Render restarts, add these two variables in <strong>Render &rarr; Environment</strong>:</p>
+  <pre>EMAIL_PROVIDER=gmail
+GMAIL_REFRESH_TOKEN={{ token }}</pre>
+  <p><a href="/">&larr; Back to Fleet Reports Dashboard</a></p>
+</div></body></html>""",
+        token=refresh_token,
+    )
 
 
 @app.route("/logout")
@@ -595,14 +704,12 @@ DASHBOARD_HTML = """<!doctype html>
           <div>Next auto run: <span data-next="{{ j.id }}">{{ next_runs.get(j.id, 'Off') }}</span></div>
         </div>
         <button class="send" data-job="{{ j.id }}" onclick="triggerJob('{{ j.id }}', true)">Send Report Now</button>
-        {% if j.id != 'charge_check' %}
         <button class="gen" data-job="{{ j.id }}" onclick="triggerJob('{{ j.id }}', false)">Generate Only (No Email)</button>
         <div class="btn-row">
           <a class="dl xlsx" id="dl-{{ j.id }}-xlsx" href="/api/download/{{ j.id }}/xlsx">&#8595; Excel</a>
           <a class="dl pdf" id="dl-{{ j.id }}-pdf" href="/api/download/{{ j.id }}/pdf">&#8595; PDF</a>
         </div>
         <div class="dl-note" id="dl-note-{{ j.id }}">No file generated yet since restart.</div>
-        {% endif %}
       </div>
       {% endfor %}
     </div>
