@@ -27,7 +27,14 @@ THIN = Side(style="thin", color="BFBFBF")
 BORDER = Border(left=THIN, right=THIN, top=THIN, bottom=THIN)
 RED = dict(fill=PatternFill("solid", start_color="FFC7CE", end_color="FFC7CE"), font=Font(color="9C0006", bold=True))
 GREEN = dict(fill=PatternFill("solid", start_color="C6EFCE", end_color="C6EFCE"), font=Font(color="006100"))
+ORANGE = dict(fill=PatternFill("solid", start_color="F8CBAD", end_color="F8CBAD"), font=Font(color="9C3D00", bold=True))
 YELLOW = dict(fill=PatternFill("solid", start_color="FFEB9C", end_color="FFEB9C"), font=Font(color="9C5700"))
+TRIP_STYLES = {
+    0: RED,
+    1: ORANGE,
+    2: YELLOW,
+    3: dict(fill=PatternFill("solid", start_color="C6EFCE", end_color="C6EFCE"), font=Font(color="006100", bold=True)),
+}
 SECTION_FILLS = {
     "Running": "DDEBF7", "Finished": "E2EFDA", "Remaining": "FFF2CC",
 }
@@ -109,10 +116,9 @@ def _widths(ws, widths):
 def _finished_cf(ws, last_row, dist_col="D", trips_col="E"):
     ws.conditional_formatting.add(f"{dist_col}2:{dist_col}{last_row}",
                                   CellIsRule(operator="greaterThan", formula=["45"], **RED))
-    ws.conditional_formatting.add(f"{trips_col}2:{trips_col}{last_row}",
-                                  CellIsRule(operator="equal", formula=["0"], **GREEN))
-    ws.conditional_formatting.add(f"{trips_col}2:{trips_col}{last_row}",
-                                  CellIsRule(operator="greaterThanOrEqual", formula=["1"], **YELLOW))
+    for tv, st in TRIP_STYLES.items():
+        ws.conditional_formatting.add(f"{trips_col}2:{trips_col}{last_row}",
+                                      CellIsRule(operator="equal", formula=[str(tv)], **st))
 
 
 # ---------- report builders ----------
@@ -252,16 +258,75 @@ def charge_alerts(df, threshold=35):
     return low.sort_values("charge")[["ward", "vehicle", "driver", "status", "charge"]]
 
 
+def build_charge_report(df, stamp, path, threshold=35):
+    """Low Charge Alert report: vehicles below threshold, lowest charge first."""
+    low = charge_alerts(df, threshold)
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Low Charge Alert"
+    ws["A1"] = f"Low Charge Alert (<{threshold}%) - {stamp}"
+    ws["A1"].font = Font(name="Arial", size=12, bold=True, color="FFFFFF")
+    ws["A1"].fill = HDR_FILL
+    ws["A1"].alignment = Alignment(horizontal="left", vertical="center")
+    ws.merge_cells("A1:E1")
+    for cc in range(1, 6):
+        ws.cell(row=1, column=cc).fill = HDR_FILL
+    ws.row_dimensions[1].height = 24
+
+    cols = ["Ward No.", "Vehicle", "Driver", "Status", "Charge (%)"]
+    _header(ws, 3, cols)
+    r = 4
+    for x in low.itertuples(index=False):
+        pct = int(round(x.charge))
+        _body(ws, r, [x.ward, x.vehicle, x.driver, x.status, pct], center_from=1)
+        ws.cell(row=r, column=3).alignment = Alignment(horizontal="left")
+        chg_cell = ws.cell(row=r, column=5)
+        chg_cell.number_format = '0"%"'
+        if pct < 20:
+            chg_cell.fill, chg_cell.font = RED["fill"], RED["font"]
+        elif pct < 30:
+            chg_cell.fill, chg_cell.font = ORANGE["fill"], ORANGE["font"]
+        else:
+            chg_cell.fill, chg_cell.font = YELLOW["fill"], YELLOW["font"]
+        r += 1
+    last = r - 1
+    if last >= 4:
+        ws.auto_filter = AutoFilter(ref=f"A3:E{last}")
+        ws.cell(row=r + 1, column=1, value=f"Total low-charge vehicles (<{threshold}%): {len(low)}").font = SEC_FONT
+    else:
+        ws.merge_cells("A4:E4")
+        ws["A4"] = f"All vehicles are at or above {threshold}% charge."
+        ws["A4"].font = Font(name="Arial", size=10, color="006100", bold=True)
+        ws["A4"].fill = GREEN["fill"]
+        ws["A4"].alignment = Alignment(horizontal="center", vertical="center")
+        ws["A4"].border = BORDER
+    _widths(ws, {"A": 12, "B": 14, "C": 32, "D": 18, "E": 14})
+    wb.save(path)
+    return {
+        "low_count": len(low),
+        "threshold": threshold,
+        "lowest": int(round(low.charge.min())) if not low.empty else None,
+        "total_vehicles": len(df),
+    }
+
+
 # ---------- Daily Vehicle Operations Report (21 columns + Find Vehicle) ----------
 
 DAILY_OPS_NAVY = "1F3A5F"
 DAILY_OPS_SUB = "E8EEF5"
 DAILY_OPS_SUMMARY = "F2F5F9"
+# 0 trips = Red (none done), 1 = Orange/Peach, 2 = Yellow, 3 = Green (complete)
 DAILY_OPS_TRIP_FILLS = {
-    3: "BDD7EE",
-    2: "F8CBAD",
-    1: "FFEB9C",
-    0: "C6EFCE",
+    0: "FFC7CE",
+    1: "F8CBAD",
+    2: "FFEB9C",
+    3: "C6EFCE",
+}
+DAILY_OPS_TRIP_FONTS = {
+    0: ("9C0006", True),
+    1: ("9C3D00", True),
+    2: ("9C5700", False),
+    3: ("006100", True),
 }
 DAILY_OPS_DIST_RED = "FFC7CE"
 
@@ -685,14 +750,16 @@ def build_daily_operations_report(df, report_date_str, path):
                 font=Font(name="Arial", size=10, color="9C0006", bold=True),
             ),
         )
-        # Conditional formatting: dumpyard trips colours matching exact workbook palette
+        # Conditional formatting: dumpyard trips (0=Red, 1=Peach, 2=Yellow, 3=Green)
         for trip_val, hex_color in DAILY_OPS_TRIP_FILLS.items():
+            fcolor, fbold = DAILY_OPS_TRIP_FONTS[trip_val]
             ws.conditional_formatting.add(
                 f"E4:E{last}",
                 CellIsRule(
                     operator="equal",
                     formula=[str(trip_val)],
                     fill=PatternFill("solid", start_color=hex_color, end_color=hex_color),
+                    font=Font(name="Arial", size=10, color=fcolor, bold=fbold),
                 ),
             )
 
@@ -737,10 +804,10 @@ def build_daily_operations_report(df, report_date_str, path):
     ws.cell(row=key_row, column=1, value="Colour key").font = SEC_FONT
     legend = [
         ("Daily distance above 45 km", DAILY_OPS_DIST_RED, "9C0006"),
-        ("3 dumpyard trips", DAILY_OPS_TRIP_FILLS[3], "000000"),
-        ("2 dumpyard trips", DAILY_OPS_TRIP_FILLS[2], "000000"),
-        ("1 dumpyard trip", DAILY_OPS_TRIP_FILLS[1], "000000"),
-        ("0 dumpyard trips", DAILY_OPS_TRIP_FILLS[0], "000000"),
+        ("0 dumpyard trips (Red)", DAILY_OPS_TRIP_FILLS[0], "9C0006"),
+        ("1 dumpyard trip (Peach)", DAILY_OPS_TRIP_FILLS[1], "9C3D00"),
+        ("2 dumpyard trips (Yellow)", DAILY_OPS_TRIP_FILLS[2], "9C5700"),
+        ("3 dumpyard trips (Green)", DAILY_OPS_TRIP_FILLS[3], "006100"),
     ]
     for offset, (label, hex_color, font_color) in enumerate(legend, 1):
         rr = key_row + offset

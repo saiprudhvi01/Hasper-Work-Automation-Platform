@@ -141,10 +141,24 @@ def job_distance(df, stamp, out):
     return f"Trips and Distance {stamp}", body, attachments
 
 
-def job_charge(df, stamp, out):
+def job_charge(df, stamp, out, always_build=False):
     low = reports.charge_alerts(df, CHARGE_THRESHOLD)
+    if low.empty and not always_build:
+        return None  # no auto-email when nothing is low
+    path = os.path.join(out, safe(f"Low_Charge_Alert_{stamp}.xlsx"))
+    stats = reports.build_charge_report(df, stamp, path, threshold=CHARGE_THRESHOLD)
+    attachments = _attach_pdf(path, out, "charge", stamp, stats)
     if low.empty:
-        return None  # no email when nothing is low
+        wa = (
+            f"*GMC Fleet Charge Check (<{CHARGE_THRESHOLD}%)*\n"
+            f"Time: {stamp} IST\n\n"
+            f"All vehicles are at or above {CHARGE_THRESHOLD}% charge.\n"
+            f"Excel & PDF report attached."
+        )
+        body = (f"<p>All vehicles are at or above {CHARGE_THRESHOLD}% charge at {stamp} IST.</p>"
+                f"{_whatsapp_block(wa)}")
+        return f"Low Charge Report (All OK) - {stamp}", body, attachments
+
     rows = "".join(
         f"<tr><td>{r.ward}</td><td>{r.vehicle}</td><td>{r.driver}</td><td>{r.status}</td><td>{int(r.charge)}%</td></tr>"
         for r in low.itertuples(index=False))
@@ -154,13 +168,14 @@ def job_charge(df, stamp, out):
         f"Time: {stamp} IST\n"
         f"Vehicles low: {len(low)}\n\n"
         + "\n".join(wa_lines)
+        + "\n\nExcel & PDF reports attached."
     )
     body = (f"<p>Charge alert at {stamp} IST: {len(low)} vehicle(s) below {CHARGE_THRESHOLD}%.</p>"
             "<table border='1' cellpadding='4' cellspacing='0'>"
             "<tr><th>Ward</th><th>Vehicle</th><th>Driver</th><th>Status</th><th>Charge</th></tr>"
             f"{rows}</table>"
             f"{_whatsapp_block(wa)}")
-    return f"CHARGE ALERT below {CHARGE_THRESHOLD}% - {stamp}", body, []
+    return f"CHARGE ALERT below {CHARGE_THRESHOLD}% - {stamp}", body, attachments
 
 
 JOBS = {
@@ -270,7 +285,11 @@ def execute_job(job_name, csv_override=None, dry_run=False, notify_error=True, k
             if not csv_override and export:
                 downloaded_dir = os.path.dirname(export)
             df = reports.load_fleet(export)
-            result = JOBS[job_name](df, stamp, out)
+            if job_name == "charge_check":
+                # On Generate Only (send_mail=False) or dry-run, always build Excel + PDF
+                result = job_charge(df, stamp, out, always_build=(dry_run or not send_mail))
+            else:
+                result = JOBS[job_name](df, stamp, out)
             if result is None:
                 msg = f"[{stamp}] {job_name}: nothing to send (no vehicle below {CHARGE_THRESHOLD}%)"
                 print(msg)

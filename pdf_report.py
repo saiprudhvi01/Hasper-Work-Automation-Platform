@@ -3,14 +3,13 @@
 Uses ReportLab (pure Python, tiny memory footprint) for Render Free Tier.
 Features:
   - Executive navy hero banner, KPI summary cards, and Colour Key pill bar
-  - Exact colour coding for Status values, Dumpyard Trips, >45 km distance, and ND
+  - Exact colour coding for Status values, Dumpyard Trips (0=Red, 1=Peach,
+    2=Yellow, 3=Green), >45 km distance, Low Charge (%), and ND
   - Tightly tuned column widths (no wasted space; crisp alignment)
-  - Universal Quick Vehicle Index with clickable in-PDF links + PDF bookmarks
-    (works on WhatsApp, Gmail, iOS, Android, and desktop — unlike PDF JavaScript
-    forms, which mobile viewers block)
+  - Clean clickable Quick Jump Index (works on WhatsApp, Gmail, iOS, Android,
+    and desktop — no JavaScript or AcroForm bloat)
 """
 import datetime as dt
-import json
 import re
 
 import openpyxl
@@ -18,7 +17,6 @@ from reportlab.lib import colors
 from reportlab.lib.pagesizes import A3, A4, landscape
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
-from reportlab.pdfbase.pdfdoc import PDFArray, PDFDictionary, PDFName, PDFString
 from reportlab.pdfgen import canvas
 from reportlab.platypus import (
     Flowable,
@@ -42,15 +40,17 @@ TEXT_DARK = "#0F172A"
 TEXT_MUTED = "#475569"
 
 RED_BG, RED_FG = "#FFC7CE", "#9C0006"
-GREEN_BG, GREEN_FG = "#C6EFCE", "#006100"
+ORANGE_BG, ORANGE_FG = "#F8CBAD", "#9C3D00"
 YELLOW_BG, YELLOW_FG = "#FFEB9C", "#9C5700"
+GREEN_BG, GREEN_FG = "#C6EFCE", "#006100"
 ND_BG, ND_FG = "#F1F5F9", "#64748B"
 
+# 0 trips = Red (none done), 1 = Peach/Orange, 2 = Yellow, 3 = Green (complete)
 TRIP_COLORS = {
-    3: ("#BDD7EE", "#0C4A6E"),  # blue
-    2: ("#F8CBAD", "#7C2D12"),  # peach
-    1: ("#FFEB9C", "#78350F"),  # yellow
-    0: ("#C6EFCE", "#14532D"),  # green
+    0: (RED_BG, RED_FG),
+    1: (ORANGE_BG, ORANGE_FG),
+    2: (YELLOW_BG, YELLOW_FG),
+    3: (GREEN_BG, GREEN_FG),
 }
 
 STATUS_COLORS = {
@@ -298,204 +298,8 @@ def _legend_bar(chips, avail_w):
     return tbl
 
 
-class _InteractiveFindForm(Flowable):
-    """Embeds a real AcroForm Find-a-Vehicle search form + ES3 PDF JavaScript.
-
-    Works live in Adobe Acrobat Reader, Foxit, PDF-XChange, and Nitro PDF.
-    On mobile viewers that disable PDF JavaScript (WhatsApp/Gmail/iOS/Drive),
-    the clickable Quick Jump Index right below still works universally.
-    """
-
-    def __init__(self, width, field_labels, lookup_map):
-        super().__init__()
-        self.width = width
-        self.field_labels = field_labels
-        self.lookup_map = lookup_map
-        self.cols = 4 if len(field_labels) > 8 else 3
-        self.n_rows = (len(field_labels) + self.cols - 1) // self.cols
-        self.row_h = 20
-        self.top_h = 44
-        self.height = self.top_h + self.n_rows * (self.row_h + 6) + 8
-
-    def _build_js(self):
-        data_json = json.dumps(self.lookup_map, ensure_ascii=True)
-        n_fields = len(self.field_labels)
-        return (
-            f"var DB = {data_json};\n"
-            "function doFind() {\n"
-            "  var raw = String(this.getField('veh_query').value || '').toUpperCase();\n"
-            "  var cleaned = raw.replace(/HPL/g, '').replace(/[^0-9A-Z]/g, '');\n"
-            "  var num = cleaned.replace(/^0+/, '') || cleaned;\n"
-            "  var rec = DB[cleaned] || DB[num] || null;\n"
-            "  var st = this.getField('veh_status');\n"
-            "  if (!cleaned) {\n"
-            "    st.value = 'Waiting for a vehicle number...';\n"
-            f"    for (var i = 0; i < {n_fields}; i++) {{ this.getField('fld_' + i).value = ''; }}\n"
-            "    return;\n"
-            "  }\n"
-            "  if (!rec) {\n"
-            "    st.value = 'Vehicle not found: ' + raw;\n"
-            f"    for (var j = 0; j < {n_fields}; j++) {{ this.getField('fld_' + j).value = ''; }}\n"
-            "    return;\n"
-            "  }\n"
-            "  st.value = 'Vehicle found!';\n"
-            f"  for (var k = 0; k < {n_fields}; k++) {{\n"
-            "    this.getField('fld_' + k).value = (rec[k] === undefined || rec[k] === null || rec[k] === '') ? '-' : String(rec[k]);\n"
-            "  }\n"
-            "}\n"
-            "doFind();\n"
-        )
-
-    def draw(self):
-        canv = self.canv
-        form = canv.acroForm
-        js_code = self._build_js()
-        top_y = self.height
-
-        # Outer card background
-        canv.saveState()
-        canv.setFillColor(colors.HexColor(SUMMARY_BG))
-        canv.setStrokeColor(colors.HexColor(BORDER_CLR))
-        canv.setLineWidth(0.6)
-        canv.roundRect(0, 0, self.width, self.height, 4, fill=1, stroke=1)
-        canv.restoreState()
-
-        # Labels + Input row
-        input_y = top_y - 28
-        canv.saveState()
-        canv.setFont("Helvetica-Bold", 8.5)
-        canv.setFillColor(colors.HexColor(NAVY))
-        canv.drawString(10, input_y + 6, "Type Vehicle No.:")
-        canv.restoreState()
-
-        query_w = min(130, self.width * 0.25)
-        form.textfieldRelative(
-            name="veh_query",
-            tooltip="Type 71 or HPL 71, then click Find or press Tab",
-            x=108,
-            y=input_y,
-            width=query_w,
-            height=20,
-            borderStyle="solid",
-            borderColor=colors.HexColor(NAVY),
-            fillColor=colors.HexColor("#FFF2CC"),
-            textColor=colors.HexColor(TEXT_DARK),
-            borderWidth=1,
-            fontSize=10,
-            value="",
-            forceBorder=True,
-        )
-
-        # Push button ("Find") with embedded JavaScript action
-        btn_x = 108 + query_w + 10
-        btn_w = 56
-        btn_y = input_y
-        # Translate relative coords to absolute page coords for manual widget annotation
-        bx1, by1 = canv.absolutePosition(btn_x, btn_y)
-        bx2, by2 = canv.absolutePosition(btn_x + btn_w, btn_y + 20)
-
-        js_action = PDFDictionary({
-            "S": PDFName("JavaScript"),
-            "JS": PDFString(js_code),
-        })
-        # Attach JS on veh_query blur (/AA /Bl) so pressing Tab/Enter after typing auto-runs
-        if form.fields:
-            qref = form.fields[-1]
-            qobj = None
-            if isinstance(qref, PDFDictionary):
-                qobj = qref
-            elif hasattr(qref, "name") and qref.name in canv._doc.idToObject:
-                qobj = canv._doc.idToObject[qref.name]
-            if isinstance(qobj, PDFDictionary):
-                qobj.dict["AA"] = PDFDictionary({"Bl": js_action})
-
-        # Visual appearance of the Find button directly on canvas
-        canv.saveState()
-        canv.setFillColor(colors.HexColor("#2563EB"))
-        canv.setStrokeColor(colors.HexColor(NAVY))
-        canv.roundRect(btn_x, btn_y, btn_w, 20, 3, fill=1, stroke=1)
-        canv.setFillColor(colors.white)
-        canv.setFont("Helvetica-Bold", 9)
-        canv.drawCentredString(btn_x + btn_w / 2, btn_y + 6.5, "Find")
-        canv.restoreState()
-
-        # Register pushbutton widget annotation via ReportLab's AcroForm registry
-        btn_dict = PDFDictionary({
-            "Type": PDFName("Annot"),
-            "Subtype": PDFName("Widget"),
-            "FT": PDFName("Btn"),
-            "Ff": 65536,  # Pushbutton flag
-            "T": PDFString("veh_find_btn"),
-            "TU": PDFString("Click to look up vehicle details"),
-            "Rect": PDFArray([bx1, by1, bx2, by2]),
-            "F": 4,
-            "MK": PDFDictionary({
-                "CA": PDFString("Find"),
-                "BG": PDFArray([0.145, 0.388, 0.922]),
-                "BC": PDFArray([0.122, 0.227, 0.373]),
-            }),
-            "DA": PDFString("/Helv 9 Tf 1 1 1 rg"),
-            "A": js_action,
-        })
-        canv._addAnnotation(btn_dict)
-        form.fields.append(form.getRef(btn_dict))
-
-        # Status readout field
-        st_x = btn_x + btn_w + 14
-        st_w = max(120, self.width - st_x - 10)
-        form.textfieldRelative(
-            name="veh_status",
-            x=st_x,
-            y=input_y,
-            width=st_w,
-            height=20,
-            borderStyle="solid",
-            borderColor=colors.HexColor(BORDER_CLR),
-            fillColor=colors.white,
-            textColor=colors.HexColor(NAVY),
-            borderWidth=0.6,
-            fontSize=8.5,
-            fieldFlags="readOnly",
-            value="Waiting for a vehicle number (Adobe Reader / Foxit)...",
-            forceBorder=True,
-        )
-
-        # Result fields grid
-        pad_x = 10
-        gap_x = 8
-        cell_w = (self.width - pad_x * 2 - gap_x * (self.cols - 1)) / self.cols
-        for idx, label in enumerate(self.field_labels):
-            rr = idx // self.cols
-            cc = idx % self.cols
-            x = pad_x + cc * (cell_w + gap_x)
-            y = top_y - self.top_h - (rr + 1) * (self.row_h + 6) + 6
-
-            canv.saveState()
-            canv.setFont("Helvetica-Bold", 6.5)
-            canv.setFillColor(colors.HexColor("#475569"))
-            canv.drawString(x, y + self.row_h - 4.5, label.upper())
-            canv.restoreState()
-
-            form.textfieldRelative(
-                name=f"fld_{idx}",
-                x=x,
-                y=y - 4,
-                width=cell_w,
-                height=16,
-                borderStyle="solid",
-                borderColor=colors.HexColor(BORDER_CLR),
-                fillColor=colors.white,
-                textColor=colors.HexColor(TEXT_DARK),
-                borderWidth=0.5,
-                fontSize=8.0,
-                fieldFlags="readOnly",
-                value="",
-                forceBorder=True,
-            )
-
-
-def _vehicle_index_section(entries, avail_w, cols=10, field_labels=None, lookup_map=None):
-    """Interactive AcroForm Find-a-Vehicle form (desktop Adobe/Foxit) + Quick Jump Index (all viewers)."""
+def _vehicle_index_section(entries, avail_w, cols=10, **kwargs):
+    """Lightweight clickable Quick Jump Index sorted numerically (no JS bloat)."""
     if not entries:
         return []
     seen = {}
@@ -505,15 +309,14 @@ def _vehicle_index_section(entries, avail_w, cols=10, field_labels=None, lookup_
 
     elems = [
         PageBreak(),
-        _BookmarkAnchor("vehicle_index", title="Find Vehicle Index", level=0),
+        _BookmarkAnchor("vehicle_index", title="Quick Vehicle Index", level=0),
     ]
     hdr = Table(
         [
-            [_p("Find a Vehicle", 12, bold=True, color="#FFFFFF", align=0)],
+            [_p("Quick Vehicle Index", 11.5, bold=True, color="#FFFFFF", align=0)],
             [_p(
-                "Desktop (Adobe Acrobat / Foxit): type 71 or HPL 71 above and click Find (or press Tab) to display that vehicle's details right here in the PDF.  "
-                "Mobile / WhatsApp / Gmail / Chrome: tap any HPL # in the Quick Jump Index below to jump straight to its row.",
-                7.2, color=NAVY, align=0,
+                "Tap any vehicle number below to jump straight to its full row, or use your PDF viewer's Search (magnifying glass / Ctrl+F).",
+                7.6, color=NAVY, align=0,
             )],
         ],
         colWidths=[avail_w],
@@ -530,14 +333,7 @@ def _vehicle_index_section(entries, avail_w, cols=10, field_labels=None, lookup_
         ("BOTTOMPADDING", (0, 1), (0, 1), 4),
     ]))
     elems.append(hdr)
-    elems.append(Spacer(1, 6))
-
-    if field_labels and lookup_map:
-        elems.append(_InteractiveFindForm(avail_w, field_labels, lookup_map))
-        elems.append(Spacer(1, 8))
-
-    elems.append(_p("Quick Jump Index (tap any vehicle number)", 8.5, bold=True, color=NAVY, align=0))
-    elems.append(Spacer(1, 3))
+    elems.append(Spacer(1, 5))
 
     grid_rows = []
     cur = []
@@ -614,10 +410,10 @@ def _render_daily_ops(ws, doc, footer_text, stats):
 
     elems.append(_legend_bar([
         ("Distance > 45 km", RED_BG, RED_FG),
-        ("3 Trips", TRIP_COLORS[3][0], TRIP_COLORS[3][1]),
-        ("2 Trips", TRIP_COLORS[2][0], TRIP_COLORS[2][1]),
-        ("1 Trip", TRIP_COLORS[1][0], TRIP_COLORS[1][1]),
-        ("0 Trips", TRIP_COLORS[0][0], TRIP_COLORS[0][1]),
+        ("0 Trips (Red)", TRIP_COLORS[0][0], TRIP_COLORS[0][1]),
+        ("1 Trip (Peach)", TRIP_COLORS[1][0], TRIP_COLORS[1][1]),
+        ("2 Trips (Yellow)", TRIP_COLORS[2][0], TRIP_COLORS[2][1]),
+        ("3 Trips (Green)", TRIP_COLORS[3][0], TRIP_COLORS[3][1]),
         ("No Data (ND)", ND_BG, ND_FG),
     ], avail_w))
     elems.append(Spacer(1, 5))
@@ -903,15 +699,20 @@ def _render_simple_table(ws, doc, footer_text, report_kind, stats):
 
     chips = [("Distance > 45 km", RED_BG, RED_FG)]
     if report_kind == "finished":
-        chips += [("0 Trips (Green)", GREEN_BG, GREEN_FG), ("1+ Trips (Yellow)", YELLOW_BG, YELLOW_FG)]
+        chips += [
+            ("0 Trips", TRIP_COLORS[0][0], TRIP_COLORS[0][1]),
+            ("1 Trip", TRIP_COLORS[1][0], TRIP_COLORS[1][1]),
+            ("2 Trips", TRIP_COLORS[2][0], TRIP_COLORS[2][1]),
+            ("3 Trips", TRIP_COLORS[3][0], TRIP_COLORS[3][1]),
+        ]
     else:
         chips += [
             ("Covering route", "#DBEAFE", "#1E40AF"),
             ("Finished", GREEN_BG, GREEN_FG),
-            ("3 Trips", TRIP_COLORS[3][0], TRIP_COLORS[3][1]),
-            ("2 Trips", TRIP_COLORS[2][0], TRIP_COLORS[2][1]),
-            ("1 Trip", TRIP_COLORS[1][0], TRIP_COLORS[1][1]),
             ("0 Trips", TRIP_COLORS[0][0], TRIP_COLORS[0][1]),
+            ("1 Trip", TRIP_COLORS[1][0], TRIP_COLORS[1][1]),
+            ("2 Trips", TRIP_COLORS[2][0], TRIP_COLORS[2][1]),
+            ("3 Trips", TRIP_COLORS[3][0], TRIP_COLORS[3][1]),
         ]
     elems.append(_legend_bar(chips, avail_w))
     elems.append(Spacer(1, 5))
@@ -955,14 +756,10 @@ def _render_simple_table(ws, doc, footer_text, report_kind, stats):
             elif c == dist_col and isinstance(v, (int, float)) and not isinstance(v, bool) and v > 45:
                 bg, fg, bold = RED_BG, RED_FG, True
             elif c == trip_col and isinstance(v, (int, float)) and not isinstance(v, bool):
-                if report_kind == "finished":
-                    bg, fg = (GREEN_BG, GREEN_FG) if v == 0 else (YELLOW_BG, YELLOW_FG)
+                ts = _trip_style(v)
+                if ts:
+                    bg, fg = ts
                     bold = True
-                else:
-                    ts = _trip_style(v)
-                    if ts:
-                        bg, fg = ts
-                        bold = True
             if bg:
                 styles.append(("BACKGROUND", (c, out_r), (c, out_r), colors.HexColor(bg)))
             row_cells.append(_p(txt, 7.2, bold=bold, color=fg, align=align))
@@ -981,6 +778,115 @@ def _render_simple_table(ws, doc, footer_text, report_kind, stats):
     elems.append(tbl)
 
     elems.extend(_vehicle_index_section(index_entries, avail_w, cols=10, field_labels=headers, lookup_map=lookup_map))
+    doc.build(elems, canvasmaker=lambda *a, **kw: _NumberedCanvas(*a, footer_text=footer_text, **kw))
+
+
+def _render_charge(ws, doc, footer_text, stats):
+    """Styled A4 Landscape PDF for Low Charge Alert report."""
+    avail_w = doc.width
+    threshold = stats.get("threshold", 35)
+    raw_title = str(ws["A1"].value or f"Low Charge Alert (<{threshold}%)")
+    rows = []
+    for r in range(4, ws.max_row + 1):
+        vals = [ws.cell(r, c).value for c in range(1, 6)]
+        if all(v is None or str(v).strip() == "" for v in vals):
+            continue
+        first_s = str(vals[0] or "").strip().lower()
+        if first_s.startswith("total low-charge") or first_s.startswith("all vehicles are at or above"):
+            continue
+        rows.append(vals)
+
+    lowest = stats.get("lowest")
+    lowest_str = f"{lowest}%" if lowest is not None else "—"
+    elems = [_BookmarkAnchor("top_overview", title="Low Charge Alert", level=0)]
+    elems.append(_hero_banner(
+        "Guntur Municipal Corporation \u2013 Low Charge Alert",
+        f"{raw_title}   |   Vehicles below {threshold}% battery charge (lowest first)",
+        f"{len(rows)} Low",
+        avail_w,
+        has_index=bool(rows),
+    ))
+    elems.append(Spacer(1, 5))
+
+    elems.append(_kpi_strip([
+        ("Low Charge Vehicles", f"{len(rows):,}", RED_FG if rows else GREEN_FG, RED_BG if rows else GREEN_BG),
+        ("Threshold", f"<{threshold}%", NAVY, SUMMARY_BG),
+        ("Lowest Charge", lowest_str, RED_FG if rows else GREEN_FG, RED_BG if rows else GREEN_BG),
+        ("Total Checked", f"{stats.get('total_vehicles', len(rows)):,}", "#1D4ED8", "#DBEAFE"),
+    ], avail_w))
+    elems.append(Spacer(1, 4))
+    elems.append(_legend_bar([
+        ("Critical (<20%)", RED_BG, RED_FG),
+        ("Low (20–29%)", ORANGE_BG, ORANGE_FG),
+        (f"Warning (30–{threshold-1}%)", YELLOW_BG, YELLOW_FG),
+        ("Finished", GREEN_BG, GREEN_FG),
+        ("Covering route", "#DBEAFE", "#1E40AF"),
+    ], avail_w))
+    elems.append(Spacer(1, 5))
+
+    if not rows:
+        ok_box = Table(
+            [[_p(f"All vehicles are at or above {threshold}% charge — no low-charge alerts.", 10, bold=True, color=GREEN_FG, align=1)]],
+            colWidths=[avail_w],
+        )
+        ok_box.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (0, 0), colors.HexColor(GREEN_BG)),
+            ("BOX", (0, 0), (0, 0), 0.8, colors.HexColor(GREEN_FG)),
+            ("TOPPADDING", (0, 0), (0, 0), 14),
+            ("BOTTOMPADDING", (0, 0), (0, 0), 14),
+        ]))
+        elems.append(ok_box)
+        doc.build(elems, canvasmaker=lambda *a, **kw: _NumberedCanvas(*a, footer_text=footer_text, **kw))
+        return
+
+    headers = ["Ward No.", "Vehicle", "Driver Name", "Status", "Charge (%)"]
+    widths = _scale_widths([18, 24, 72, 38, 24], avail_w)
+    table_data = [[_p(h, 7.6, bold=True, color="#FFFFFF", align=1) for h in headers]]
+    styles = [
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor(NAVY)),
+        ("GRID", (0, 0), (-1, -1), 0.35, colors.HexColor(BORDER_CLR)),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("TOPPADDING", (0, 0), (-1, 0), 4),
+        ("BOTTOMPADDING", (0, 0), (-1, 0), 4),
+        ("TOPPADDING", (0, 1), (-1, -1), 2.8),
+        ("BOTTOMPADDING", (0, 1), (-1, -1), 2.8),
+        ("LEFTPADDING", (0, 0), (-1, -1), 3),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 3),
+    ]
+    index_entries = []
+    for out_r, vals in enumerate(rows, 1):
+        styles.append(("BACKGROUND", (0, out_r), (-1, out_r), colors.white if out_r % 2 == 1 else colors.HexColor(ZEBRA)))
+        anchor, veh_label, veh_num = _veh_anchor(vals[1])
+        index_entries.append((anchor, veh_label, veh_num))
+        row_cells = []
+        for c, v in enumerate(vals):
+            if c == 1 and v:
+                row_cells.append(_p_raw(f'<a name="{anchor}"/><b>{_esc(_fmt_cell(v))}</b>', 7.3, color=NAVY, align=1))
+                continue
+            txt = f"{int(round(v))}%" if (c == 4 and isinstance(v, (int, float)) and not isinstance(v, bool)) else _fmt_cell(v)
+            fg, bold, bg = TEXT_DARK, False, None
+            align = 0 if c == 2 else 1
+            if c == 3:
+                st = _status_style(v)
+                if st:
+                    bg, fg = st
+                    bold = True
+            elif c == 4 and isinstance(v, (int, float)) and not isinstance(v, bool):
+                if v < 20:
+                    bg, fg, bold = RED_BG, RED_FG, True
+                elif v < 30:
+                    bg, fg, bold = ORANGE_BG, ORANGE_FG, True
+                else:
+                    bg, fg, bold = YELLOW_BG, YELLOW_FG, True
+            if bg:
+                styles.append(("BACKGROUND", (c, out_r), (c, out_r), colors.HexColor(bg)))
+            row_cells.append(_p(txt, 7.2, bold=bold, color=fg, align=align))
+        table_data.append(row_cells)
+
+    tbl = Table(table_data, colWidths=widths, repeatRows=1)
+    tbl.setStyle(TableStyle(styles))
+    elems.append(tbl)
+    elems.extend(_vehicle_index_section(index_entries, avail_w, cols=10))
     doc.build(elems, canvasmaker=lambda *a, **kw: _NumberedCanvas(*a, footer_text=footer_text, **kw))
 
 
@@ -1010,6 +916,8 @@ def build_pdf_from_excel(xlsx_path, pdf_path, report_kind="generic", footer_text
         _render_daily_ops(ws, doc, footer_text, stats)
     elif report_kind == "status":
         _render_status(ws, doc, footer_text, stats)
+    elif report_kind == "charge":
+        _render_charge(ws, doc, footer_text, stats)
     else:
         _render_simple_table(ws, doc, footer_text, report_kind, stats)
     return pdf_path
