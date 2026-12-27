@@ -11,13 +11,15 @@ import datetime as dt
 import hmac
 import os
 import secrets
+import shutil
+import tempfile
 import threading
 from collections import deque
 from zoneinfo import ZoneInfo
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
-from flask import Flask, jsonify, redirect, render_template_string, request, session, url_for
+from flask import Flask, jsonify, redirect, render_template_string, request, send_file, session, url_for
 
 import run as fleet_run
 
@@ -81,6 +83,32 @@ _current_job = None
 _history = deque(maxlen=30)
 _scheduler = None
 _daily_ops_sent_date = None
+_latest_files = {}
+_latest_dir = tempfile.mkdtemp(prefix="fleet_latest_")
+atexit.register(lambda: shutil.rmtree(_latest_dir, ignore_errors=True))
+
+
+def _save_latest_files(job_id, files_dict):
+    if not files_dict:
+        return
+    stamp = _now_str()
+    with _state_lock:
+        slot = _latest_files.setdefault(job_id, {})
+        for ext, meta in files_dict.items():
+            if ext in ("xlsx", "pdf") and os.path.exists(meta["path"]):
+                slot[ext] = {"path": meta["path"], "name": meta["name"], "updated_at": stamp}
+
+
+def _public_latest_files():
+    with _state_lock:
+        return {
+            job_id: {
+                ext: {"name": m["name"], "updated_at": m["updated_at"]}
+                for ext, m in formats.items()
+                if os.path.exists(m["path"])
+            }
+            for job_id, formats in _latest_files.items()
+        }
 
 
 def _now_str():
@@ -113,7 +141,7 @@ def _record_finish(job_id, trigger, started_at, status, message):
         })
 
 
-def _run_job_sync(job_id, trigger="manual"):
+def _run_job_sync(job_id, trigger="manual", send_mail=True):
     global _daily_ops_sent_date
     today_ist = dt.datetime.now(IST).strftime("%Y-%m-%d")
     if trigger == "auto" and job_id == "daily_ops_1600" and _daily_ops_sent_date == today_ist:
@@ -128,8 +156,9 @@ def _run_job_sync(job_id, trigger="manual"):
     is_final_auto = (job_id == "daily_ops_1600" and trigger == "auto" and dt.datetime.now(IST).hour >= 17)
     notify_err = True if (job_id != "daily_ops_1600" or trigger != "auto" or is_final_auto) else False
     try:
-        res = fleet_run.execute_job(job_id, notify_error=notify_err)
-        if job_id == "daily_ops_1600" and res["status"] == "ok":
+        res = fleet_run.execute_job(job_id, notify_error=notify_err, keep_dir=_latest_dir, send_mail=send_mail)
+        _save_latest_files(job_id, res.get("files"))
+        if job_id == "daily_ops_1600" and send_mail and res["status"] == "ok":
             _daily_ops_sent_date = today_ist
         _record_finish(job_id, trigger, started_at, res["status"], res["message"])
         return True, res["message"]
@@ -140,7 +169,7 @@ def _run_job_sync(job_id, trigger="manual"):
         _job_lock.release()
 
 
-def _start_job_async(job_id, trigger="manual"):
+def _start_job_async(job_id, trigger="manual", send_mail=True):
     global _daily_ops_sent_date
     if not _job_lock.acquire(blocking=False):
         return False, "Another report job is already running. Please wait."
@@ -150,8 +179,9 @@ def _start_job_async(job_id, trigger="manual"):
     def _worker():
         global _daily_ops_sent_date
         try:
-            res = fleet_run.execute_job(job_id)
-            if job_id == "daily_ops_1600" and res["status"] == "ok":
+            res = fleet_run.execute_job(job_id, keep_dir=_latest_dir, send_mail=send_mail, notify_error=send_mail)
+            _save_latest_files(job_id, res.get("files"))
+            if job_id == "daily_ops_1600" and send_mail and res["status"] == "ok":
                 _daily_ops_sent_date = dt.datetime.now(IST).strftime("%Y-%m-%d")
             _record_finish(job_id, trigger, started_at, res["status"], res["message"])
         except Exception as exc:
@@ -160,7 +190,8 @@ def _start_job_async(job_id, trigger="manual"):
             _job_lock.release()
 
     threading.Thread(target=_worker, daemon=True, name=f"job-{job_id}").start()
-    return True, f"Started '{JOB_BY_ID[job_id]['title']}'."
+    action = "Started" if send_mail else "Generating files for"
+    return True, f"{action} '{JOB_BY_ID[job_id]['title']}'."
 
 
 def start_scheduler():
@@ -290,6 +321,7 @@ def api_status():
         "auto_schedule": AUTO_SCHEDULE,
         "current_job": current,
         "next_runs": _next_runs(),
+        "latest_files": _public_latest_files(),
         "history": history,
     })
 
@@ -305,10 +337,30 @@ def api_trigger(job_id):
         return err
     if job_id not in JOB_BY_ID:
         return jsonify({"error": f"Unknown job '{job_id}'", "valid_jobs": list(JOB_BY_ID.keys())}), 404
-    trigger = "external" if request.method == "GET" else "manual"
-    started, message = _start_job_async(job_id, trigger=trigger)
+    send_mail = request.args.get("email", "1").strip().lower() not in ("0", "false", "no")
+    trigger = "external" if request.method == "GET" else ("download-only" if not send_mail else "manual")
+    started, message = _start_job_async(job_id, trigger=trigger, send_mail=send_mail)
     code = 202 if started else 409
     return jsonify({"started": started, "job": job_id, "message": message}), code
+
+
+@app.route("/api/download/<job_id>/<fmt>")
+def api_download(job_id, fmt):
+    err = _require_auth_json()
+    if err:
+        return err
+    fmt = fmt.lower()
+    if job_id not in JOB_BY_ID or fmt not in ("xlsx", "pdf"):
+        return jsonify({"error": "Invalid report or file format."}), 404
+    with _state_lock:
+        meta = _latest_files.get(job_id, {}).get(fmt)
+    if not meta or not os.path.exists(meta["path"]):
+        return jsonify({"error": f"No {fmt.upper()} file available yet for '{job_id}'. Click Send Report Now or Generate Only first."}), 404
+    mimetype = (
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        if fmt == "xlsx" else "application/pdf"
+    )
+    return send_file(meta["path"], as_attachment=True, download_name=meta["name"], mimetype=mimetype)
 
 
 LOGIN_HTML = """<!doctype html>
@@ -370,6 +422,18 @@ DASHBOARD_HTML = """<!doctype html>
     button.send { border:0; border-radius:8px; padding:10px 14px; background:#2563eb; color:#fff; font-weight:600; font-size:14px; cursor:pointer; }
     button.send:hover:not(:disabled) { background:#1d4ed8; }
     button.send:disabled { background:#334155; color:#94a3b8; cursor:not-allowed; }
+    .btn-row { display:flex; gap:8px; }
+    button.gen { flex:1; border:1px solid #475569; border-radius:8px; padding:7px 10px; background:#0f172a; color:#cbd5e1; font-weight:600; font-size:12px; cursor:pointer; }
+    button.gen:hover:not(:disabled) { background:#1e293b; color:#fff; }
+    button.gen:disabled { opacity:.5; cursor:not-allowed; }
+    a.dl { flex:1; text-align:center; text-decoration:none; border-radius:8px; padding:7px 8px; font-weight:600; font-size:12px; border:1px solid #334155; background:#0f172a; color:#64748b; pointer-events:none; }
+    a.dl.ready.xlsx { border-color:#16a34a; color:#86efac; background:#052e16; pointer-events:auto; }
+    a.dl.ready.xlsx:hover { background:#14532d; }
+    a.dl.ready.pdf { border-color:#dc2626; color:#fca5a5; background:#450a0a; pointer-events:auto; }
+    a.dl.ready.pdf:hover { background:#7f1d1d; }
+    .dl-note { font-size:11px; color:#64748b; min-height:14px; }
+    .hist-dl a { color:#93c5fd; text-decoration:none; font-weight:600; margin-right:8px; font-size:12px; }
+    .hist-dl a:hover { text-decoration:underline; }
     .panel { background:#1e293b; border:1px solid #334155; border-radius:12px; overflow:hidden; }
     .panel-head { padding:14px 18px; border-bottom:1px solid #334155; display:flex; justify-content:space-between; align-items:center; }
     .panel-head h3 { margin:0; font-size:15px; }
@@ -415,7 +479,15 @@ DASHBOARD_HTML = """<!doctype html>
           <div>Schedule: <strong>{{ j.schedule_label }}</strong></div>
           <div>Next auto run: <span data-next="{{ j.id }}">{{ next_runs.get(j.id, 'Off') }}</span></div>
         </div>
-        <button class="send" data-job="{{ j.id }}" onclick="triggerJob('{{ j.id }}')">Send Report Now</button>
+        <button class="send" data-job="{{ j.id }}" onclick="triggerJob('{{ j.id }}', true)">Send Report Now</button>
+        {% if j.id != 'charge_check' %}
+        <button class="gen" data-job="{{ j.id }}" onclick="triggerJob('{{ j.id }}', false)">Generate Only (No Email)</button>
+        <div class="btn-row">
+          <a class="dl xlsx" id="dl-{{ j.id }}-xlsx" href="/api/download/{{ j.id }}/xlsx">&#8595; Excel</a>
+          <a class="dl pdf" id="dl-{{ j.id }}-pdf" href="/api/download/{{ j.id }}/pdf">&#8595; PDF</a>
+        </div>
+        <div class="dl-note" id="dl-note-{{ j.id }}">No file generated yet since restart.</div>
+        {% endif %}
       </div>
       {% endfor %}
     </div>
@@ -443,12 +515,13 @@ DASHBOARD_HTML = """<!doctype html>
       el.style.display = 'block';
     }
     function setButtonsDisabled(disabled) {
-      document.querySelectorAll('button.send').forEach(b => b.disabled = disabled);
+      document.querySelectorAll('button.send, button.gen').forEach(b => b.disabled = disabled);
     }
-    async function triggerJob(jobId) {
+    async function triggerJob(jobId, sendEmail = true) {
       setButtonsDisabled(true);
       try {
-        const res = await fetch('/api/trigger/' + encodeURIComponent(jobId), { method: 'POST' });
+        const qs = sendEmail ? '' : '?email=0';
+        const res = await fetch('/api/trigger/' + encodeURIComponent(jobId) + qs, { method: 'POST' });
         const data = await res.json();
         showToast(data.message || data.error || 'Request sent.', !res.ok);
         await refresh();
@@ -487,18 +560,45 @@ DASHBOARD_HTML = """<!doctype html>
           if (el) el.textContent = next;
         }
 
+        const latest = data.latest_files || {};
+        document.querySelectorAll('a.dl').forEach(a => {
+          const m = a.id.match(/^dl-(.+)-(xlsx|pdf)$/);
+          if (!m) return;
+          const info = (latest[m[1]] || {})[m[2]];
+          if (info) {
+            a.classList.add('ready');
+            a.title = `${info.name} (${info.updated_at})`;
+          } else {
+            a.classList.remove('ready');
+            a.removeAttribute('title');
+          }
+        });
+        Object.keys(latest).forEach(id => {
+          const note = document.getElementById(`dl-note-${id}`);
+          const anyFile = latest[id].xlsx || latest[id].pdf;
+          if (note && anyFile) {
+            note.textContent = `Ready (${anyFile.updated_at})`;
+          }
+        });
+
         const hw = document.getElementById('history-wrap');
         if (!data.history || !data.history.length) {
           hw.innerHTML = '<div class="empty">No runs yet since server start.</div>';
         } else {
-          const rows = data.history.map(h => `
+          const rows = data.history.map(h => {
+            const lf = latest[h.job] || {};
+            const links = [];
+            if (h.status === 'ok' && lf.xlsx) links.push(`<a href="/api/download/${encodeURIComponent(h.job)}/xlsx">Excel</a>`);
+            if (h.status === 'ok' && lf.pdf) links.push(`<a href="/api/download/${encodeURIComponent(h.job)}/pdf">PDF</a>`);
+            return `
             <tr>
               <td>${esc(h.finished_at)}</td>
               <td><strong>${esc(h.title)}</strong></td>
               <td>${esc(h.trigger)}</td>
               <td><span class="badge ${esc(h.status)}">${esc(h.status)}</span></td>
-              <td>${esc(h.message)}</td>
-            </tr>`).join('');
+              <td>${esc(h.message)}${links.length ? `<div class="hist-dl">${links.join('')}</div>` : ''}</td>
+            </tr>`;
+          }).join('');
           hw.innerHTML = `<table><thead><tr><th>Finished</th><th>Report</th><th>Trigger</th><th>Status</th><th>Details</th></tr></thead><tbody>${rows}</tbody></table>`;
         }
       } catch (e) {

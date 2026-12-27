@@ -250,7 +250,7 @@ def _run_daily_ops_job(csv_override, stamp, report_date_str, out):
         raise
 
 
-def execute_job(job_name, csv_override=None, dry_run=False, notify_error=True):
+def execute_job(job_name, csv_override=None, dry_run=False, notify_error=True, keep_dir=None, send_mail=True):
     """Run one report job and return a structured result dict."""
     if job_name not in JOBS:
         raise ValueError(f"Unknown job: {job_name}")
@@ -276,6 +276,17 @@ def execute_job(job_name, csv_override=None, dry_run=False, notify_error=True):
                 print(msg)
                 return {"status": "skipped", "job": job_name, "stamp": stamp, "message": msg}
             subject, html, attachments = result
+
+        kept_files = {}
+        if keep_dir and attachments:
+            os.makedirs(keep_dir, exist_ok=True)
+            for p, n in attachments:
+                ext = os.path.splitext(n)[1].lower().lstrip(".")
+                if ext in ("xlsx", "pdf"):
+                    dest = os.path.join(keep_dir, f"{job_name}.{ext}")
+                    shutil.copy2(p, dest)
+                    kept_files[ext] = {"path": dest, "name": n}
+
         if dry_run:
             saved = []
             for p, n in attachments:
@@ -285,13 +296,27 @@ def execute_job(job_name, csv_override=None, dry_run=False, notify_error=True):
                 print("saved", n)
             msg = f"[dry-run] would email {report_to}: {subject}; files: {saved}"
             print(msg)
-            return {"status": "ok", "job": job_name, "stamp": stamp, "subject": subject, "message": msg}
+            return {
+                "status": "ok", "job": job_name, "stamp": stamp,
+                "subject": subject, "message": msg, "files": kept_files,
+            }
+        if not send_mail:
+            names = [n for _, n in attachments]
+            msg = f"Generated {', '.join(names)} (ready to download, no email sent)"
+            print(f"[{stamp}] {msg}")
+            return {
+                "status": "ok", "job": job_name, "stamp": stamp,
+                "subject": subject, "message": msg, "files": kept_files,
+            }
         if not report_to:
             raise ValueError("REPORT_TO_EMAIL environment variable is not set")
         msg_id = send_email(subject, html, report_to, attachments)
         msg = f"Sent '{subject}' to {report_to} (messageId {msg_id})"
         print(f"[{stamp}] {msg}")
-        return {"status": "ok", "job": job_name, "stamp": stamp, "subject": subject, "message_id": msg_id, "message": msg}
+        return {
+            "status": "ok", "job": job_name, "stamp": stamp,
+            "subject": subject, "message_id": msg_id, "message": msg, "files": kept_files,
+        }
     except Exception as exc:
         if exc.__class__.__name__ == "ReportNotReadyError" and not notify_error:
             msg = f"[{stamp}] {job_name}: not ready yet ({exc})"
@@ -299,7 +324,7 @@ def execute_job(job_name, csv_override=None, dry_run=False, notify_error=True):
             return {"status": "skipped", "job": job_name, "stamp": stamp, "message": msg}
         err = traceback.format_exc()
         print(err, file=sys.stderr)
-        if notify_error and not dry_run and report_to and os.environ.get("BREVO_API_KEY"):
+        if notify_error and not dry_run and send_mail and report_to and os.environ.get("BREVO_API_KEY"):
             try:
                 send_email(f"ERROR: {job_name} failed at {stamp}", f"<pre>{err}</pre>", report_to)
             except Exception:
