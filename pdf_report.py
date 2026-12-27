@@ -10,6 +10,7 @@ Features:
     forms, which mobile viewers block)
 """
 import datetime as dt
+import json
 import re
 
 import openpyxl
@@ -17,6 +18,7 @@ from reportlab.lib import colors
 from reportlab.lib.pagesizes import A3, A4, landscape
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
+from reportlab.pdfbase.pdfdoc import PDFArray, PDFDictionary, PDFName, PDFString
 from reportlab.pdfgen import canvas
 from reportlab.platypus import (
     Flowable,
@@ -296,8 +298,204 @@ def _legend_bar(chips, avail_w):
     return tbl
 
 
-def _vehicle_index_section(entries, avail_w, cols=10):
-    """Clickable Quick Vehicle Index sorted numerically so any viewer can tap HPL # to jump."""
+class _InteractiveFindForm(Flowable):
+    """Embeds a real AcroForm Find-a-Vehicle search form + ES3 PDF JavaScript.
+
+    Works live in Adobe Acrobat Reader, Foxit, PDF-XChange, and Nitro PDF.
+    On mobile viewers that disable PDF JavaScript (WhatsApp/Gmail/iOS/Drive),
+    the clickable Quick Jump Index right below still works universally.
+    """
+
+    def __init__(self, width, field_labels, lookup_map):
+        super().__init__()
+        self.width = width
+        self.field_labels = field_labels
+        self.lookup_map = lookup_map
+        self.cols = 4 if len(field_labels) > 8 else 3
+        self.n_rows = (len(field_labels) + self.cols - 1) // self.cols
+        self.row_h = 20
+        self.top_h = 44
+        self.height = self.top_h + self.n_rows * (self.row_h + 6) + 8
+
+    def _build_js(self):
+        data_json = json.dumps(self.lookup_map, ensure_ascii=True)
+        n_fields = len(self.field_labels)
+        return (
+            f"var DB = {data_json};\n"
+            "function doFind() {\n"
+            "  var raw = String(this.getField('veh_query').value || '').toUpperCase();\n"
+            "  var cleaned = raw.replace(/HPL/g, '').replace(/[^0-9A-Z]/g, '');\n"
+            "  var num = cleaned.replace(/^0+/, '') || cleaned;\n"
+            "  var rec = DB[cleaned] || DB[num] || null;\n"
+            "  var st = this.getField('veh_status');\n"
+            "  if (!cleaned) {\n"
+            "    st.value = 'Waiting for a vehicle number...';\n"
+            f"    for (var i = 0; i < {n_fields}; i++) {{ this.getField('fld_' + i).value = ''; }}\n"
+            "    return;\n"
+            "  }\n"
+            "  if (!rec) {\n"
+            "    st.value = 'Vehicle not found: ' + raw;\n"
+            f"    for (var j = 0; j < {n_fields}; j++) {{ this.getField('fld_' + j).value = ''; }}\n"
+            "    return;\n"
+            "  }\n"
+            "  st.value = 'Vehicle found!';\n"
+            f"  for (var k = 0; k < {n_fields}; k++) {{\n"
+            "    this.getField('fld_' + k).value = (rec[k] === undefined || rec[k] === null || rec[k] === '') ? '-' : String(rec[k]);\n"
+            "  }\n"
+            "}\n"
+            "doFind();\n"
+        )
+
+    def draw(self):
+        canv = self.canv
+        form = canv.acroForm
+        js_code = self._build_js()
+        top_y = self.height
+
+        # Outer card background
+        canv.saveState()
+        canv.setFillColor(colors.HexColor(SUMMARY_BG))
+        canv.setStrokeColor(colors.HexColor(BORDER_CLR))
+        canv.setLineWidth(0.6)
+        canv.roundRect(0, 0, self.width, self.height, 4, fill=1, stroke=1)
+        canv.restoreState()
+
+        # Labels + Input row
+        input_y = top_y - 28
+        canv.saveState()
+        canv.setFont("Helvetica-Bold", 8.5)
+        canv.setFillColor(colors.HexColor(NAVY))
+        canv.drawString(10, input_y + 6, "Type Vehicle No.:")
+        canv.restoreState()
+
+        query_w = min(130, self.width * 0.25)
+        form.textfieldRelative(
+            name="veh_query",
+            tooltip="Type 71 or HPL 71, then click Find or press Tab",
+            x=108,
+            y=input_y,
+            width=query_w,
+            height=20,
+            borderStyle="solid",
+            borderColor=colors.HexColor(NAVY),
+            fillColor=colors.HexColor("#FFF2CC"),
+            textColor=colors.HexColor(TEXT_DARK),
+            borderWidth=1,
+            fontSize=10,
+            value="",
+            forceBorder=True,
+        )
+
+        # Push button ("Find") with embedded JavaScript action
+        btn_x = 108 + query_w + 10
+        btn_w = 56
+        btn_y = input_y
+        # Translate relative coords to absolute page coords for manual widget annotation
+        bx1, by1 = canv.absolutePosition(btn_x, btn_y)
+        bx2, by2 = canv.absolutePosition(btn_x + btn_w, btn_y + 20)
+
+        js_action = PDFDictionary({
+            "S": PDFName("JavaScript"),
+            "JS": PDFString(js_code),
+        })
+        # Attach JS on veh_query blur (/AA /Bl) so pressing Tab/Enter after typing auto-runs
+        if form.fields:
+            qref = form.fields[-1]
+            qobj = None
+            if isinstance(qref, PDFDictionary):
+                qobj = qref
+            elif hasattr(qref, "name") and qref.name in canv._doc.idToObject:
+                qobj = canv._doc.idToObject[qref.name]
+            if isinstance(qobj, PDFDictionary):
+                qobj.dict["AA"] = PDFDictionary({"Bl": js_action})
+
+        # Visual appearance of the Find button directly on canvas
+        canv.saveState()
+        canv.setFillColor(colors.HexColor("#2563EB"))
+        canv.setStrokeColor(colors.HexColor(NAVY))
+        canv.roundRect(btn_x, btn_y, btn_w, 20, 3, fill=1, stroke=1)
+        canv.setFillColor(colors.white)
+        canv.setFont("Helvetica-Bold", 9)
+        canv.drawCentredString(btn_x + btn_w / 2, btn_y + 6.5, "Find")
+        canv.restoreState()
+
+        # Register pushbutton widget annotation via ReportLab's AcroForm registry
+        btn_dict = PDFDictionary({
+            "Type": PDFName("Annot"),
+            "Subtype": PDFName("Widget"),
+            "FT": PDFName("Btn"),
+            "Ff": 65536,  # Pushbutton flag
+            "T": PDFString("veh_find_btn"),
+            "TU": PDFString("Click to look up vehicle details"),
+            "Rect": PDFArray([bx1, by1, bx2, by2]),
+            "F": 4,
+            "MK": PDFDictionary({
+                "CA": PDFString("Find"),
+                "BG": PDFArray([0.145, 0.388, 0.922]),
+                "BC": PDFArray([0.122, 0.227, 0.373]),
+            }),
+            "DA": PDFString("/Helv 9 Tf 1 1 1 rg"),
+            "A": js_action,
+        })
+        canv._addAnnotation(btn_dict)
+        form.fields.append(form.getRef(btn_dict))
+
+        # Status readout field
+        st_x = btn_x + btn_w + 14
+        st_w = max(120, self.width - st_x - 10)
+        form.textfieldRelative(
+            name="veh_status",
+            x=st_x,
+            y=input_y,
+            width=st_w,
+            height=20,
+            borderStyle="solid",
+            borderColor=colors.HexColor(BORDER_CLR),
+            fillColor=colors.white,
+            textColor=colors.HexColor(NAVY),
+            borderWidth=0.6,
+            fontSize=8.5,
+            fieldFlags="readOnly",
+            value="Waiting for a vehicle number (Adobe Reader / Foxit)...",
+            forceBorder=True,
+        )
+
+        # Result fields grid
+        pad_x = 10
+        gap_x = 8
+        cell_w = (self.width - pad_x * 2 - gap_x * (self.cols - 1)) / self.cols
+        for idx, label in enumerate(self.field_labels):
+            rr = idx // self.cols
+            cc = idx % self.cols
+            x = pad_x + cc * (cell_w + gap_x)
+            y = top_y - self.top_h - (rr + 1) * (self.row_h + 6) + 6
+
+            canv.saveState()
+            canv.setFont("Helvetica-Bold", 6.5)
+            canv.setFillColor(colors.HexColor("#475569"))
+            canv.drawString(x, y + self.row_h - 4.5, label.upper())
+            canv.restoreState()
+
+            form.textfieldRelative(
+                name=f"fld_{idx}",
+                x=x,
+                y=y - 4,
+                width=cell_w,
+                height=16,
+                borderStyle="solid",
+                borderColor=colors.HexColor(BORDER_CLR),
+                fillColor=colors.white,
+                textColor=colors.HexColor(TEXT_DARK),
+                borderWidth=0.5,
+                fontSize=8.0,
+                fieldFlags="readOnly",
+                value="",
+                forceBorder=True,
+            )
+
+
+def _vehicle_index_section(entries, avail_w, cols=10, field_labels=None, lookup_map=None):
+    """Interactive AcroForm Find-a-Vehicle form (desktop Adobe/Foxit) + Quick Jump Index (all viewers)."""
     if not entries:
         return []
     seen = {}
@@ -311,10 +509,11 @@ def _vehicle_index_section(entries, avail_w, cols=10):
     ]
     hdr = Table(
         [
-            [_p("Find a Vehicle — Quick Jump Index", 11.5, bold=True, color="#FFFFFF", align=0)],
+            [_p("Find a Vehicle", 12, bold=True, color="#FFFFFF", align=0)],
             [_p(
-                "Tap any vehicle number below to jump straight to its full row, or use your PDF viewer's Search (magnifying glass / Ctrl+F) to type a number like '71' or 'HPL 71'.",
-                7.6, color=NAVY, align=0,
+                "Desktop (Adobe Acrobat / Foxit): type 71 or HPL 71 above and click Find (or press Tab) to display that vehicle's details right here in the PDF.  "
+                "Mobile / WhatsApp / Gmail / Chrome: tap any HPL # in the Quick Jump Index below to jump straight to its row.",
+                7.2, color=NAVY, align=0,
             )],
         ],
         colWidths=[avail_w],
@@ -331,7 +530,14 @@ def _vehicle_index_section(entries, avail_w, cols=10):
         ("BOTTOMPADDING", (0, 1), (0, 1), 4),
     ]))
     elems.append(hdr)
-    elems.append(Spacer(1, 5))
+    elems.append(Spacer(1, 6))
+
+    if field_labels and lookup_map:
+        elems.append(_InteractiveFindForm(avail_w, field_labels, lookup_map))
+        elems.append(Spacer(1, 8))
+
+    elems.append(_p("Quick Jump Index (tap any vehicle number)", 8.5, bold=True, color=NAVY, align=0))
+    elems.append(Spacer(1, 3))
 
     grid_rows = []
     cur = []
@@ -350,8 +556,8 @@ def _vehicle_index_section(entries, avail_w, cols=10):
     gstyle = [
         ("GRID", (0, 0), (-1, -1), 0.35, colors.HexColor(BORDER_CLR)),
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-        ("TOPPADDING", (0, 0), (-1, -1), 3.2),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 3.2),
+        ("TOPPADDING", (0, 0), (-1, -1), 3.0),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 3.0),
         ("ROWBACKGROUNDS", (0, 0), (-1, -1), [colors.white, colors.HexColor(ZEBRA)]),
     ]
     grid.setStyle(TableStyle(gstyle))
@@ -456,12 +662,17 @@ def _render_daily_ops(ws, doc, footer_text, stats):
     ]
 
     index_entries = []
+    lookup_map = {}
+    lookup_labels = [str(h) for h in headers[1:]]  # 20 fields (Ward No. .. Route Covered (%))
     for out_r, row in enumerate(raw_rows, 1):
         base_bg = colors.white if out_r % 2 == 1 else colors.HexColor(ZEBRA)
         styles.append(("BACKGROUND", (0, out_r), (-1, out_r), base_bg))
         row_cells = []
         anchor, veh_label, veh_num = _veh_anchor(_fmt_cell(row[2].value, row[2].number_format))
         index_entries.append((anchor, veh_label, veh_num))
+        key_token = str(veh_num) if veh_num != 999999 else re.sub(r"[^A-Z0-9]", "", veh_label.upper())
+        if key_token:
+            lookup_map[key_token] = [_fmt_cell(cell.value, cell.number_format) or "-" for cell in row[1:]]
 
         for c, cell in enumerate(row, 1):
             val = cell.value
@@ -498,8 +709,8 @@ def _render_daily_ops(ws, doc, footer_text, stats):
     tbl.setStyle(TableStyle(styles))
     elems.append(tbl)
 
-    # Append clickable Quick Vehicle Index (sorted numerically)
-    elems.extend(_vehicle_index_section(index_entries, avail_w, cols=10))
+    # Append interactive Find Vehicle form + clickable Quick Jump Index
+    elems.extend(_vehicle_index_section(index_entries, avail_w, cols=10, field_labels=lookup_labels, lookup_map=lookup_map))
 
     doc.build(elems, canvasmaker=lambda *a, **kw: _NumberedCanvas(*a, footer_text=footer_text, **kw))
 
@@ -520,12 +731,13 @@ def _render_status(ws, doc, footer_text, stats):
     ))
     elems.append(Spacer(1, 5))
 
-    # Parse sections cleanly out of the workbook (decoupling summary labels from column A width!)
+    # Parse actual section headers like "RUNNING  (115)", ignoring summary rows at top
     sections = []
     cur_sec = None
+    sec_re = re.compile(r"^(RUNNING|FINISHED|REMAINING|OTHER STATUS)\s+\(\d+\)$", re.I)
     for r in range(1, ws.max_row + 1):
         a = ws.cell(r, 1).value
-        if isinstance(a, str) and any(a.strip().upper().startswith(k) for k in ("RUNNING", "FINISHED", "REMAINING", "OTHER STATUS")):
+        if isinstance(a, str) and sec_re.fullmatch(a.strip()):
             cur_sec = {"title": a.strip(), "rows": []}
             sections.append(cur_sec)
             continue
@@ -568,6 +780,7 @@ def _render_status(ws, doc, footer_text, stats):
     headers = ["Ward No.", "Vehicle", "Driver Name", "Status", "Dist. (km)", "Dumpyard Trips"]
     widths = _scale_widths([15, 22, 62, 34, 20, 22], avail_w)
     index_entries = []
+    lookup_map = {}
 
     for sec in sections:
         if not sec["rows"]:
@@ -596,6 +809,9 @@ def _render_status(ws, doc, footer_text, stats):
             styles.append(("BACKGROUND", (0, idx), (5, idx), colors.white if idx % 2 == 0 else colors.HexColor(ZEBRA)))
             anchor, veh_label, veh_num = _veh_anchor(vals[1])
             index_entries.append((anchor, veh_label, veh_num))
+            key_token = str(veh_num) if veh_num != 999999 else re.sub(r"[^A-Z0-9]", "", veh_label.upper())
+            if key_token:
+                lookup_map[key_token] = [_fmt_cell(v) or "-" for v in vals]
             row_cells = []
             for c, v in enumerate(vals):
                 txt = _fmt_cell(v)
@@ -626,7 +842,7 @@ def _render_status(ws, doc, footer_text, stats):
         elems.append(tbl)
         elems.append(Spacer(1, 7))
 
-    elems.extend(_vehicle_index_section(index_entries, avail_w, cols=10))
+    elems.extend(_vehicle_index_section(index_entries, avail_w, cols=10, field_labels=headers, lookup_map=lookup_map))
     doc.build(elems, canvasmaker=lambda *a, **kw: _NumberedCanvas(*a, footer_text=footer_text, **kw))
 
 
@@ -715,10 +931,14 @@ def _render_simple_table(ws, doc, footer_text, report_kind, stats):
     ]
 
     index_entries = []
+    lookup_map = {}
     for out_r, vals in enumerate(rows, 1):
         styles.append(("BACKGROUND", (0, out_r), (-1, out_r), colors.white if out_r % 2 == 1 else colors.HexColor(ZEBRA)))
         anchor, veh_label, veh_num = _veh_anchor(vals[veh_col])
         index_entries.append((anchor, veh_label, veh_num))
+        key_token = str(veh_num) if veh_num != 999999 else re.sub(r"[^A-Z0-9]", "", veh_label.upper())
+        if key_token:
+            lookup_map[key_token] = [_fmt_cell(v) or "-" for v in vals]
         row_cells = []
         for c, v in enumerate(vals):
             txt = _fmt_cell(v)
@@ -760,7 +980,7 @@ def _render_simple_table(ws, doc, footer_text, report_kind, stats):
     tbl.setStyle(TableStyle(styles))
     elems.append(tbl)
 
-    elems.extend(_vehicle_index_section(index_entries, avail_w, cols=10))
+    elems.extend(_vehicle_index_section(index_entries, avail_w, cols=10, field_labels=headers, lookup_map=lookup_map))
     doc.build(elems, canvasmaker=lambda *a, **kw: _NumberedCanvas(*a, footer_text=footer_text, **kw))
 
 
