@@ -10,6 +10,7 @@ import atexit
 import datetime as dt
 import hmac
 import os
+import re
 import secrets
 import shutil
 import tempfile
@@ -17,6 +18,7 @@ import threading
 from collections import deque
 from zoneinfo import ZoneInfo
 
+import openpyxl
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from flask import Flask, jsonify, redirect, render_template_string, request, send_file, session, url_for
@@ -363,6 +365,97 @@ def api_download(job_id, fmt):
     return send_file(meta["path"], as_attachment=True, download_name=meta["name"], mimetype=mimetype)
 
 
+def _norm_veh_token(raw):
+    s = str(raw or "").strip().upper()
+    m = re.fullmatch(r"(?:HPL\s*[-_]?\s*)?(\d+)(?:\.0+)?", s)
+    return f"HPL {int(m.group(1))}" if m else s
+
+
+def _fmt_lookup_val(val, nfmt=None):
+    if val is None or str(val).strip() == "":
+        return "-"
+    if isinstance(val, (dt.time, dt.datetime)):
+        return f"{val.hour}:{val.minute:02d}"
+    if isinstance(val, dt.timedelta):
+        mins = int(round(val.total_seconds() / 60))
+        return f"{mins // 60}h {mins % 60:02d}m"
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        if nfmt == "00":
+            return f"{int(val):02d}"
+        if nfmt == '"HPL "0':
+            return f"HPL {int(val)}"
+        if nfmt == "0.0":
+            return f"{float(val):.1f}"
+        if float(val).is_integer():
+            return f"{int(round(val)):,}"
+        return f"{val:.1f}"
+    return str(val)
+
+
+@app.route("/api/find-vehicle")
+def api_find_vehicle():
+    err = _require_auth_json()
+    if err:
+        return err
+    q = (request.args.get("q") or "").strip()
+    if not q:
+        return jsonify({"error": "Enter a vehicle number (e.g. 71 or HPL 71)."}), 400
+    target = _norm_veh_token(q)
+
+    # Prefer Daily Vehicle Operations (richest 20-field data), then newest available Excel
+    preferred = ["daily_ops_1600", "distance_1530", "status_0940", "finished_1200", "pending_1500"]
+    with _state_lock:
+        candidates = []
+        for jid in preferred:
+            m = _latest_files.get(jid, {}).get("xlsx")
+            if m and os.path.exists(m["path"]):
+                candidates.append((jid, m))
+
+    if not candidates:
+        return jsonify({"found": False, "error": "No report generated yet since restart. Click Generate Only or Send Report Now first."}), 404
+
+    for jid, meta in candidates:
+        wb = openpyxl.load_workbook(meta["path"], data_only=True)
+        ws = wb[wb.sheetnames[0]]
+        if jid == "daily_ops_1600":
+            headers = [ws.cell(3, c).value for c in range(2, 22)]
+            for r in range(4, ws.max_row + 1):
+                c_val = ws.cell(r, 3).value
+                if c_val is None:
+                    break
+                if _norm_veh_token(c_val) == target:
+                    fields = [
+                        {"label": str(headers[i] or ""), "value": _fmt_lookup_val(ws.cell(r, i + 2).value, ws.cell(r, i + 2).number_format)}
+                        for i in range(len(headers))
+                    ]
+                    return jsonify({"found": True, "vehicle": target, "source": JOB_BY_ID[jid]["title"], "updated_at": meta["updated_at"], "fields": fields})
+        elif jid == "status_0940":
+            headers = ["Ward No.", "Vehicle", "Driver", "Status", "Dist. today (km)", "Dumpyard trips"]
+            for r in range(1, ws.max_row + 1):
+                v = ws.cell(r, 2).value
+                if v and _norm_veh_token(v) == target:
+                    fields = [
+                        {"label": headers[i], "value": _fmt_lookup_val(ws.cell(r, i + 1).value)}
+                        for i in range(len(headers))
+                    ]
+                    return jsonify({"found": True, "vehicle": target, "source": JOB_BY_ID[jid]["title"], "updated_at": meta["updated_at"], "fields": fields})
+        else:
+            hdr_row = 1 if jid == "finished_1200" else 3
+            max_c = 5 if jid == "finished_1200" else (6 if jid == "pending_1500" else 7)
+            veh_c = 2 if jid in ("finished_1200", "pending_1500") else 3
+            headers = [ws.cell(hdr_row, c).value for c in range(1, max_c + 1)]
+            for r in range(hdr_row + 1, ws.max_row + 1):
+                v = ws.cell(r, veh_c).value
+                if v and _norm_veh_token(v) == target:
+                    fields = [
+                        {"label": str(headers[i] or ""), "value": _fmt_lookup_val(ws.cell(r, i + 1).value)}
+                        for i in range(len(headers))
+                    ]
+                    return jsonify({"found": True, "vehicle": target, "source": JOB_BY_ID[jid]["title"], "updated_at": meta["updated_at"], "fields": fields})
+
+    return jsonify({"found": False, "vehicle": target, "error": f"Vehicle '{target}' not found in generated reports."}), 404
+
+
 LOGIN_HTML = """<!doctype html>
 <html lang="en">
 <head>
@@ -434,6 +527,19 @@ DASHBOARD_HTML = """<!doctype html>
     .dl-note { font-size:11px; color:#64748b; min-height:14px; }
     .hist-dl a { color:#93c5fd; text-decoration:none; font-weight:600; margin-right:8px; font-size:12px; }
     .hist-dl a:hover { text-decoration:underline; }
+    .finder { background:#1e293b; border:1px solid #334155; border-radius:12px; padding:16px 18px; margin-bottom:20px; }
+    .finder h3 { margin:0 0 10px; font-size:15px; }
+    .finder-row { display:flex; gap:8px; flex-wrap:wrap; }
+    .finder-row input { flex:1; min-width:180px; padding:9px 12px; border-radius:8px; border:1px solid #475569; background:#0f172a; color:#f8fafc; font-size:14px; }
+    .finder-row button { border:0; border-radius:8px; padding:9px 18px; background:#0ea5e9; color:#fff; font-weight:600; font-size:14px; cursor:pointer; }
+    .finder-row button:hover { background:#0284c7; }
+    .finder-res { margin-top:12px; display:none; }
+    .finder-meta { font-size:12px; color:#94a3b8; margin-bottom:8px; }
+    .finder-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(145px,1fr)); gap:8px; }
+    .fcell { background:#0f172a; border:1px solid #334155; border-radius:8px; padding:7px 10px; }
+    .fcell .fl { font-size:10.5px; color:#94a3b8; text-transform:uppercase; }
+    .fcell .fv { font-size:13.5px; font-weight:700; color:#f8fafc; margin-top:2px; }
+    .finder-err { color:#fca5a5; font-size:13px; margin-top:8px; }
     .panel { background:#1e293b; border:1px solid #334155; border-radius:12px; overflow:hidden; }
     .panel-head { padding:14px 18px; border-bottom:1px solid #334155; display:flex; justify-content:space-between; align-items:center; }
     .panel-head h3 { margin:0; font-size:15px; }
@@ -469,6 +575,15 @@ DASHBOARD_HTML = """<!doctype html>
 
     <div class="banner info" id="toast" style="display:none;"></div>
     <div class="banner busy" id="running-banner"></div>
+
+    <div class="finder">
+      <h3>Find a Vehicle</h3>
+      <form class="finder-row" onsubmit="event.preventDefault(); findVehicle();">
+        <input id="veh-input" type="text" placeholder="Type vehicle number (e.g. 71 or HPL 71)" />
+        <button type="submit">Find</button>
+      </form>
+      <div class="finder-res" id="finder-res"></div>
+    </div>
 
     <div class="grid">
       {% for j in jobs %}
@@ -603,6 +718,27 @@ DASHBOARD_HTML = """<!doctype html>
         }
       } catch (e) {
         console.error(e);
+      }
+    }
+    async function findVehicle() {
+      const q = document.getElementById('veh-input').value.trim();
+      const box = document.getElementById('finder-res');
+      if (!q) { box.style.display = 'none'; return; }
+      box.style.display = 'block';
+      box.innerHTML = '<div class="finder-meta">Searching latest generated reports...</div>';
+      try {
+        const res = await fetch('/api/find-vehicle?q=' + encodeURIComponent(q));
+        const data = await res.json();
+        if (!res.ok || !data.found) {
+          box.innerHTML = `<div class="finder-err">${esc(data.error || 'Vehicle not found.')}</div>`;
+          return;
+        }
+        const cells = (data.fields || []).map(f =>
+          `<div class="fcell"><div class="fl">${esc(f.label)}</div><div class="fv">${esc(f.value)}</div></div>`
+        ).join('');
+        box.innerHTML = `<div class="finder-meta">Showing <strong>${esc(data.vehicle)}</strong> from <strong>${esc(data.source)}</strong> (${esc(data.updated_at)})</div><div class="finder-grid">${cells}</div>`;
+      } catch (e) {
+        box.innerHTML = `<div class="finder-err">Network error: ${esc(e.message)}</div>`;
       }
     }
     refresh();
