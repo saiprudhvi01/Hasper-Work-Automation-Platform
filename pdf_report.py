@@ -183,7 +183,10 @@ def _veh_anchor(veh_val):
 
 def _trip_style(val):
     if isinstance(val, (int, float)) and not isinstance(val, bool):
-        return TRIP_COLORS.get(int(val))
+        n = int(val)
+        if n >= 3:
+            return TRIP_COLORS[3]
+        return TRIP_COLORS.get(n)
     if isinstance(val, str) and val.strip().upper() == "ND":
         return (ND_BG, ND_FG)
     return None
@@ -202,7 +205,7 @@ def _scale_widths(weights, avail_w):
 def _hero_banner(title, subtitle, badge_text, avail_w, has_index=False):
     right_html = _esc(badge_text)
     if has_index:
-        right_html += '<br/><font color="#7DD3FC"><a href="#vehicle_index">&#8594; Find Vehicle Index</a></font>'
+        right_html += '<br/><font color="#7DD3FC"><a href="#vehicle_index">&#187; Find Vehicle Index</a></font>'
     tbl = Table(
         [
             [
@@ -359,7 +362,7 @@ def _vehicle_index_section(entries, avail_w, cols=10, **kwargs):
     grid.setStyle(TableStyle(gstyle))
     elems.append(grid)
     elems.append(Spacer(1, 5))
-    elems.append(_p_raw('<a href="#top_overview" color="#1D4ED8"><b>&#8593; Back to Top / Summary</b></a>', 7.8, align=0))
+    elems.append(_p_raw('<a href="#top_overview" color="#1D4ED8"><b>&#171; Back to Top / Summary</b></a>', 7.8, align=0))
     return elems
 
 
@@ -370,7 +373,7 @@ def _render_daily_ops(ws, doc, footer_text, stats):
     elems = [_BookmarkAnchor("top_overview", title="Summary & Daily Operations", level=0)]
 
     title = ws["A1"].value or "Guntur Municipal Corporation \u2013 Daily Vehicle Operations Report"
-    subtitle = ws["A2"].value or ""
+    subtitle = re.sub(r"\s*\|\s*Solid Waste Management\s*$", "", str(ws["A2"].value or "")).strip()
     date_badge = subtitle.replace("Report date:", "").split("|")[0].strip() or "Daily Report"
     elems.append(_hero_banner(title, subtitle, date_badge, avail_w, has_index=True))
     elems.append(Spacer(1, 5))
@@ -413,7 +416,7 @@ def _render_daily_ops(ws, doc, footer_text, stats):
         ("0 Trips (Red)", TRIP_COLORS[0][0], TRIP_COLORS[0][1]),
         ("1 Trip (Peach)", TRIP_COLORS[1][0], TRIP_COLORS[1][1]),
         ("2 Trips (Yellow)", TRIP_COLORS[2][0], TRIP_COLORS[2][1]),
-        ("3 Trips (Green)", TRIP_COLORS[3][0], TRIP_COLORS[3][1]),
+        ("3+ Trips (Green)", TRIP_COLORS[3][0], TRIP_COLORS[3][1]),
         ("No Data (ND)", ND_BG, ND_FG),
     ], avail_w))
     elems.append(Spacer(1, 5))
@@ -703,7 +706,7 @@ def _render_simple_table(ws, doc, footer_text, report_kind, stats):
             ("0 Trips", TRIP_COLORS[0][0], TRIP_COLORS[0][1]),
             ("1 Trip", TRIP_COLORS[1][0], TRIP_COLORS[1][1]),
             ("2 Trips", TRIP_COLORS[2][0], TRIP_COLORS[2][1]),
-            ("3 Trips", TRIP_COLORS[3][0], TRIP_COLORS[3][1]),
+            ("3+ Trips", TRIP_COLORS[3][0], TRIP_COLORS[3][1]),
         ]
     else:
         chips += [
@@ -712,7 +715,7 @@ def _render_simple_table(ws, doc, footer_text, report_kind, stats):
             ("0 Trips", TRIP_COLORS[0][0], TRIP_COLORS[0][1]),
             ("1 Trip", TRIP_COLORS[1][0], TRIP_COLORS[1][1]),
             ("2 Trips", TRIP_COLORS[2][0], TRIP_COLORS[2][1]),
-            ("3 Trips", TRIP_COLORS[3][0], TRIP_COLORS[3][1]),
+            ("3+ Trips", TRIP_COLORS[3][0], TRIP_COLORS[3][1]),
         ]
     elems.append(_legend_bar(chips, avail_w))
     elems.append(Spacer(1, 5))

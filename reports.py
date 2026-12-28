@@ -117,8 +117,12 @@ def _finished_cf(ws, last_row, dist_col="D", trips_col="E"):
     ws.conditional_formatting.add(f"{dist_col}2:{dist_col}{last_row}",
                                   CellIsRule(operator="greaterThan", formula=["45"], **RED))
     for tv, st in TRIP_STYLES.items():
-        ws.conditional_formatting.add(f"{trips_col}2:{trips_col}{last_row}",
-                                      CellIsRule(operator="equal", formula=[str(tv)], **st))
+        if tv >= 3:
+            ws.conditional_formatting.add(f"{trips_col}2:{trips_col}{last_row}",
+                                          CellIsRule(operator="greaterThanOrEqual", formula=[str(tv)], **st))
+        else:
+            ws.conditional_formatting.add(f"{trips_col}2:{trips_col}{last_row}",
+                                          CellIsRule(operator="equal", formula=[str(tv)], **st))
 
 
 # ---------- report builders ----------
@@ -534,6 +538,34 @@ def _extract_rows_from_file(path):
     raise ValueError(f"Unsupported Daily Operations file format: {path}")
 
 
+_TOTAL_VEH_ALIASES = ("total vehicles", "total vehicle", "vehicles count", "vehicle count")
+
+
+def _find_total_vehicles_col(headers, headers_key, used_indices):
+    for alias in _TOTAL_VEH_ALIASES:
+        if alias in headers:
+            idx = headers.index(alias)
+            if idx not in used_indices:
+                return idx
+    for alias in _TOTAL_VEH_ALIASES:
+        ak = _norm_key(alias)
+        if ak in headers_key:
+            idx = headers_key.index(ak)
+            if idx not in used_indices:
+                return idx
+    return None
+
+
+def _parse_pos_int(val):
+    if _is_blank(val) or _is_nd(val):
+        return None
+    try:
+        n = int(round(float(str(val).replace(",", "").strip())))
+        return n if n > 0 else None
+    except ValueError:
+        return None
+
+
 def load_daily_operations(path):
     """Load the Daily Vehicle Operations export (XLSX, XLS, CSV, or PDF)."""
     rows = _extract_rows_from_file(path)
@@ -588,6 +620,8 @@ def load_daily_operations(path):
     _fallback_find("daily_km", ("daily", "today", "day"))
     _fallback_find("monthly_km", ("month", "mtd", "cumul"))
 
+    total_veh_idx = _find_total_vehicles_col(headers, headers_key, used_indices)
+
     print(f"[daily_ops] source headers: {headers_raw}")
     print(f"[daily_ops] matched columns: { {k: headers_raw[v] for k, v in col_map.items()} }")
     unmatched = [k for k in ("daily_km", "monthly_km") if k not in col_map]
@@ -603,6 +637,8 @@ def load_daily_operations(path):
         return row[idx]
 
     records = []
+    last_ward = None
+    ward_remaining = None
     for row in rows[hdr_idx + 1:]:
         raw_hpl = _get(row, "hpl")
         if _is_blank(raw_hpl):
@@ -614,10 +650,26 @@ def load_daily_operations(path):
         hpl_str = str(raw_hpl).strip()
         if hpl_str.lower() in ("hpl no.", "hpl no", "vehicle"):
             continue
+        raw_ward = _get(row, "ward")
+        if not _is_blank(raw_ward):
+            ward = _parse_ward(raw_ward)
+            last_ward = ward
+            if total_veh_idx is not None and total_veh_idx < len(row):
+                group_size = _parse_pos_int(row[total_veh_idx])
+                ward_remaining = (group_size - 1) if group_size is not None else None
+            else:
+                ward_remaining = None
+        elif last_ward is not None and (ward_remaining is None or ward_remaining > 0):
+            # Forward-fill merged/blank Ward No cells within the same ward group
+            ward = last_ward
+            if ward_remaining is not None:
+                ward_remaining -= 1
+        else:
+            ward = "Unassigned"
         driver_raw = _get(row, "driver")
         driver = "-" if _is_blank(driver_raw) else str(driver_raw).strip()
         records.append({
-            "ward": _parse_ward(_get(row, "ward")),
+            "ward": ward,
             "hpl": _parse_hpl(raw_hpl),
             "driver": driver,
             "trips": _parse_int_or_nd(_get(row, "trips")),
@@ -655,8 +707,11 @@ def _daily_ops_sort_key(rec):
     else:
         trip_key = (1, 0)
     ward = rec.ward
+    ward_match = re.fullmatch(r"(?i)ward\s*(\d+)", str(ward).strip())
     if isinstance(ward, int):
         ward_key = (0, ward, "")
+    elif ward_match:
+        ward_key = (0, int(ward_match.group(1)), "")
     elif str(ward).lower() == "unassigned":
         ward_key = (2, 0, "")
     else:
@@ -750,13 +805,13 @@ def build_daily_operations_report(df, report_date_str, path):
                 font=Font(name="Arial", size=10, color="9C0006", bold=True),
             ),
         )
-        # Conditional formatting: dumpyard trips (0=Red, 1=Peach, 2=Yellow, 3=Green)
+        # Conditional formatting: dumpyard trips (0=Red, 1=Peach, 2=Yellow, 3+=Green)
         for trip_val, hex_color in DAILY_OPS_TRIP_FILLS.items():
             fcolor, fbold = DAILY_OPS_TRIP_FONTS[trip_val]
             ws.conditional_formatting.add(
                 f"E4:E{last}",
                 CellIsRule(
-                    operator="equal",
+                    operator="greaterThanOrEqual" if trip_val >= 3 else "equal",
                     formula=[str(trip_val)],
                     fill=PatternFill("solid", start_color=hex_color, end_color=hex_color),
                     font=Font(name="Arial", size=10, color=fcolor, bold=fbold),
@@ -807,7 +862,7 @@ def build_daily_operations_report(df, report_date_str, path):
         ("0 dumpyard trips (Red)", DAILY_OPS_TRIP_FILLS[0], "9C0006"),
         ("1 dumpyard trip (Peach)", DAILY_OPS_TRIP_FILLS[1], "9C3D00"),
         ("2 dumpyard trips (Yellow)", DAILY_OPS_TRIP_FILLS[2], "9C5700"),
-        ("3 dumpyard trips (Green)", DAILY_OPS_TRIP_FILLS[3], "006100"),
+        ("3+ dumpyard trips (Green)", DAILY_OPS_TRIP_FILLS[3], "006100"),
     ]
     for offset, (label, hex_color, font_color) in enumerate(legend, 1):
         rr = key_row + offset
