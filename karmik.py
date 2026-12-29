@@ -1,0 +1,565 @@
+"""Fetch daily check-ins from all Karmik regions and build Excel + PDF reports.
+
+Report columns are intentionally limited to:
+  - Employee Name
+  - Check-in Time
+with a concise summary showing total employees checked in (and region counts).
+
+Credentials are read from environment variables (never hardcoded):
+  KARMIK_URL      (optional, defaults to https://karmik.iverifi.io/attendance)
+  KARMIK_USER     (required)
+  KARMIK_PASSWORD (required)
+"""
+import datetime as dt
+import os
+import re
+import tempfile
+from zoneinfo import ZoneInfo
+
+import openpyxl
+import pandas as pd
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from playwright.async_api import async_playwright
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import ParagraphStyle
+from reportlab.lib.units import mm
+from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+from pdf_report import _NumberedCanvas
+
+IST = ZoneInfo("Asia/Kolkata")
+KARMIK_URL = os.environ.get("KARMIK_URL") or "https://karmik.iverifi.io/attendance"
+
+# Styling matching existing Fleet Reports workbooks & PDFs
+NAVY = "1F3A5F"
+HDR_BLUE = "1F4E78"
+SUB_BG = "E8EEF5"
+SUMMARY_BG = "DDEBF7"
+ZEBRA_BG = "F8FAFC"
+BORDER_CLR = "CBD5E1"
+GREEN_BG = "E7F8ED"
+GREEN_FG = "166534"
+
+THIN = Side(style="thin", color=BORDER_CLR)
+BORDER = Border(left=THIN, right=THIN, top=THIN, bottom=THIN)
+
+
+def _safe_filename(name):
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", str(name or "region")).strip("_") or "region"
+
+
+def _extract_date_from_filename(filename):
+    m = re.search(r"(\d{4}-\d{2}-\d{2})", str(filename or ""))
+    return m.group(1) if m else None
+
+
+def _col_opt(df_cols, *names):
+    for n in names:
+        for c in df_cols:
+            if str(c).strip().lower() == n.lower():
+                return c
+    return None
+
+
+def _time_sort_key(t):
+    s = str(t or "").strip()
+    m = re.match(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*([AP]M))?$", s, re.I)
+    if not m:
+        return (1, 99, 99, 99, s)
+    hh, mm_, ss = int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)
+    ap = (m.group(4) or "").upper()
+    if ap == "PM" and hh != 12:
+        hh += 12
+    elif ap == "AM" and hh == 12:
+        hh = 0
+    return (0, hh, mm_, ss, s)
+
+
+async def download_all_checkins(out_dir=None):
+    """Log in to Karmik, open Attendance -> Export Check-ins, and download every region.
+
+    Returns: (files, report_date_iso, out_dir)
+      where files is a list of (region_label, local_file_path).
+    """
+    karmik_url = (os.environ.get("KARMIK_URL") or KARMIK_URL).strip()
+    user = (os.environ.get("KARMIK_USER") or "").strip()
+    password = os.environ.get("KARMIK_PASSWORD") or ""
+    if not user or not password:
+        raise ValueError(
+            "KARMIK_USER and KARMIK_PASSWORD environment variables must be set."
+        )
+
+    out_dir = out_dir or tempfile.mkdtemp(prefix="karmik_")
+    os.makedirs(out_dir, exist_ok=True)
+    files = []
+    report_date_iso = None
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(
+            headless=True,
+            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+        )
+        try:
+            ctx = await browser.new_context(
+                accept_downloads=True,
+                viewport={"width": 1440, "height": 900},
+            )
+            page = await ctx.new_page()
+            page.set_default_timeout(45_000)
+
+            await page.goto(karmik_url, wait_until="networkidle")
+            # Fill login form if redirected to /login (or email/password inputs visible)
+            email_loc = page.locator(
+                '#email, input[type="email"], input[name*="email" i]'
+            ).first
+            pwd_loc = page.locator('#password, input[type="password"]').first
+            if await email_loc.count() > 0 and await email_loc.is_visible():
+                await email_loc.fill(user)
+                await pwd_loc.fill(password)
+                await page.locator(
+                    'button[type="submit"], button:has-text("Sign in"), button:has-text("Log in")'
+                ).first.click()
+                await page.wait_for_load_state("networkidle")
+                await page.wait_for_timeout(1500)
+
+            # Verify login succeeded
+            if "/login" in page.url.lower():
+                raise RuntimeError(
+                    "Karmik login failed. Verify KARMIK_USER and KARMIK_PASSWORD."
+                )
+
+            # Navigate via left sidebar -> Attendance column
+            att_nav = page.locator(
+                'a[href="/attendance"], aside a:has-text("Attendance"), nav a:has-text("Attendance")'
+            ).first
+            if await att_nav.count() > 0 and await att_nav.is_visible():
+                await att_nav.click()
+                await page.wait_for_load_state("networkidle")
+                await page.wait_for_timeout(1200)
+            elif "/attendance" not in page.url.lower():
+                await page.goto(karmik_url, wait_until="networkidle")
+                await page.wait_for_timeout(1200)
+
+            export_btn = page.locator('button:has-text("Export Check-ins")').first
+            await export_btn.wait_for(state="visible", timeout=30_000)
+            await export_btn.click()
+            await page.wait_for_timeout(600)
+
+            # Read all region options dynamically from the Export modal dropdown
+            region_select = page.locator(
+                'select:has(option:has-text("Choose a region"))'
+            ).first
+            await region_select.wait_for(state="visible", timeout=15_000)
+            options = await region_select.evaluate(
+                "el => [...el.options].map(o => ({v: o.value, t: (o.text || '').trim()}))"
+            )
+            regions = [o for o in options if o["v"]]
+            if not regions:
+                raise RuntimeError("No regions found in Karmik Export Check-ins dropdown.")
+
+            for idx, reg in enumerate(regions):
+                # Re-open modal if the previous download closed it
+                if await region_select.count() == 0 or not await region_select.is_visible():
+                    await export_btn.click()
+                    await region_select.wait_for(state="visible", timeout=15_000)
+
+                await region_select.select_option(reg["v"])
+                await page.wait_for_timeout(250)
+
+                dl_btn = page.locator('button:has-text("Download Excel")').first
+                if not await dl_btn.is_enabled():
+                    continue
+
+                async with page.expect_download(timeout=30_000) as dl_info:
+                    await dl_btn.click()
+                download = await dl_info.value
+                suggested = download.suggested_filename or f"{_safe_filename(reg['t'])}.csv"
+                if not report_date_iso:
+                    report_date_iso = _extract_date_from_filename(suggested)
+
+                dest = os.path.join(
+                    out_dir, f"{idx:02d}_{_safe_filename(reg['t'])}_{_safe_filename(suggested)}"
+                )
+                await download.save_as(dest)
+                files.append((reg["t"], dest))
+                await page.wait_for_timeout(300)
+        finally:
+            await browser.close()
+
+    if not report_date_iso:
+        report_date_iso = dt.datetime.now(IST).strftime("%Y-%m-%d")
+
+    return files, report_date_iso, out_dir
+
+
+def _read_table(path):
+    if str(path).lower().endswith((".xlsx", ".xls")):
+        return pd.read_excel(path, dtype=str)
+    return pd.read_csv(path, dtype=str, encoding="utf-8-sig")
+
+
+def load_checkins(files):
+    """Combine downloaded region exports into clean (Employee Name, Check-in Time) data.
+
+    `files` is a list of (region_name, file_path) tuples.
+    Returns a dict with keys: total, regions, earliest, latest, rows.
+    """
+    seen_keys = set()
+    records = []
+    region_counts = []
+
+    for region_name, path in files:
+        if not path or not os.path.exists(path):
+            continue
+        raw = _read_table(path)
+        cols = list(raw.columns)
+        name_col = _col_opt(cols, "Employee Name", "Emp Name", "Name")
+        time_col = _col_opt(cols, "Check-in Time", "Check In Time", "Check-in", "Checkin Time")
+        code_col = _col_opt(cols, "Employee Code", "Emp Code", "Code", "ID")
+        if not name_col or not time_col:
+            raise KeyError(
+                f"Expected 'Employee Name' and 'Check-in Time' columns in {os.path.basename(path)}; found {cols}"
+            )
+
+        reg_count = 0
+        for row in raw.itertuples(index=False):
+            row_map = dict(zip(cols, row))
+            emp_name = str(row_map.get(name_col) or "").strip()
+            check_in = str(row_map.get(time_col) or "").strip()
+            if emp_name.lower() == "nan":
+                emp_name = ""
+            if check_in.lower() == "nan":
+                check_in = ""
+            if not emp_name or not check_in:
+                continue
+
+            emp_code = str(row_map.get(code_col) or "").strip() if code_col else ""
+            if emp_code.lower() == "nan":
+                emp_code = ""
+
+            # Deduplicate exact duplicate exports while preserving distinct employees with the same name
+            dedup_key = (region_name.lower(), emp_code.lower(), emp_name.lower(), check_in)
+            if emp_code and dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+
+            records.append({"name": emp_name, "time": check_in})
+            reg_count += 1
+
+        region_counts.append({"region": region_name, "count": reg_count})
+
+    records.sort(key=lambda r: (_time_sort_key(r["time"]), r["name"].lower()))
+    times_sorted = [r["time"] for r in records if r["time"]]
+    earliest = times_sorted[0] if times_sorted else "-"
+    latest = times_sorted[-1] if times_sorted else "-"
+
+    return {
+        "total": len(records),
+        "regions": region_counts,
+        "earliest": earliest,
+        "latest": latest,
+        "rows": records,
+    }
+
+
+def _active_region_summary(regions):
+    active = [r for r in (regions or []) if r.get("count", 0) > 0]
+    if not active:
+        return "No check-ins recorded"
+    return "  |  ".join(f"{r['region']}: {r['count']}" for r in active)
+
+
+def build_karmik_excel(data, report_date_label, stamp, out_path):
+    """Build a clean Excel workbook with ONLY Employee Name, Check-in Time, and Summary."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Check-ins"
+    ws.views.sheetView[0].showGridLines = True
+
+    # Title banner (Row 1)
+    ws.merge_cells("A1:B1")
+    t = ws["A1"]
+    t.value = "Karmik Daily Check-in Report"
+    t.font = Font(name="Arial", size=14, bold=True, color="FFFFFF")
+    t.fill = PatternFill("solid", start_color=NAVY, end_color=NAVY)
+    t.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws.row_dimensions[1].height = 28
+
+    # Subtitle (Row 2)
+    ws.merge_cells("A2:B2")
+    sub = ws["A2"]
+    sub.value = f"Date: {report_date_label}   |   Generated: {stamp} IST"
+    sub.font = Font(name="Arial", size=9.5, italic=True, color="334155")
+    sub.fill = PatternFill("solid", start_color=SUB_BG, end_color=SUB_BG)
+    sub.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws.row_dimensions[2].height = 19
+
+    # Summary row (Row 3)
+    ws["A3"].value = "Total Employees Checked In"
+    ws["A3"].font = Font(name="Arial", size=11, bold=True, color=GREEN_FG)
+    ws["A3"].fill = PatternFill("solid", start_color=GREEN_BG, end_color=GREEN_BG)
+    ws["A3"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws["A3"].border = BORDER
+
+    ws["B3"].value = int(data["total"])
+    ws["B3"].font = Font(name="Arial", size=13, bold=True, color=GREEN_FG)
+    ws["B3"].fill = PatternFill("solid", start_color=GREEN_BG, end_color=GREEN_BG)
+    ws["B3"].alignment = Alignment(horizontal="center", vertical="center")
+    ws["B3"].border = BORDER
+    ws.row_dimensions[3].height = 24
+
+    # Compact region breakdown summary (Row 4)
+    ws.merge_cells("A4:B4")
+    reg_cell = ws["A4"]
+    reg_cell.value = f"Regions: {_active_region_summary(data.get('regions'))}   (Earliest: {data['earliest']}  |  Latest: {data['latest']})"
+    reg_cell.font = Font(name="Arial", size=9, color="334155")
+    reg_cell.fill = PatternFill("solid", start_color=ZEBRA_BG, end_color=ZEBRA_BG)
+    reg_cell.alignment = Alignment(horizontal="left", vertical="center", indent=1, wrap_text=True)
+    ws["A4"].border = BORDER
+    ws["B4"].border = BORDER
+    ws.row_dimensions[4].height = 18
+
+    # Blank spacer (Row 5)
+    ws.row_dimensions[5].height = 6
+
+    # Table header (Row 6) — ONLY Employee Name & Check-in Time
+    hdr_row = 6
+    headers = ["Employee Name", "Check-in Time"]
+    hdr_fill = PatternFill("solid", start_color=HDR_BLUE, end_color=HDR_BLUE)
+    hdr_font = Font(name="Arial", size=10.5, bold=True, color="FFFFFF")
+    for col_idx, label in enumerate(headers, 1):
+        c = ws.cell(hdr_row, col_idx, label)
+        c.fill = hdr_fill
+        c.font = hdr_font
+        c.border = BORDER
+        c.alignment = Alignment(
+            horizontal="left" if col_idx == 1 else "center",
+            vertical="center",
+            indent=1 if col_idx == 1 else 0,
+        )
+    ws.row_dimensions[hdr_row].height = 22
+
+    # Data rows
+    body_font = Font(name="Arial", size=10, color="0F172A")
+    zebra_fill = PatternFill("solid", start_color=ZEBRA_BG, end_color=ZEBRA_BG)
+    white_fill = PatternFill("solid", start_color="FFFFFF", end_color="FFFFFF")
+
+    start_row = hdr_row + 1
+    rows = data.get("rows") or []
+    for i, rec in enumerate(rows):
+        r = start_row + i
+        fill = zebra_fill if i % 2 == 1 else white_fill
+        c1 = ws.cell(r, 1, rec["name"])
+        c2 = ws.cell(r, 2, rec["time"])
+        c1.font = body_font
+        c2.font = body_font
+        c1.fill = fill
+        c2.fill = fill
+        c1.border = BORDER
+        c2.border = BORDER
+        c1.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+        c2.alignment = Alignment(horizontal="center", vertical="center")
+        ws.row_dimensions[r].height = 19
+
+    # Total summary row at bottom
+    end_data_row = start_row + len(rows) - 1
+    tot_row = start_row + len(rows)
+    tot_fill = PatternFill("solid", start_color=SUMMARY_BG, end_color=SUMMARY_BG)
+    tot_font = Font(name="Arial", size=10, bold=True, color=NAVY)
+    c_lbl = ws.cell(tot_row, 1, "Total Employees Checked In")
+    c_val = ws.cell(
+        tot_row,
+        2,
+        f"=COUNTA(A{start_row}:A{end_data_row})" if rows else 0,
+    )
+    for c in (c_lbl, c_val):
+        c.fill = tot_fill
+        c.font = tot_font
+        c.border = BORDER
+    c_lbl.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    c_val.alignment = Alignment(horizontal="center", vertical="center")
+    ws.row_dimensions[tot_row].height = 22
+
+    ws.column_dimensions["A"].width = 46
+    ws.column_dimensions["B"].width = 20
+    ws.freeze_panes = f"A{start_row}"
+    if rows:
+        ws.auto_filter.ref = f"A{hdr_row}:B{end_data_row}"
+
+    ws.page_setup.orientation = ws.ORIENTATION_PORTRAIT
+    ws.page_setup.paperSize = ws.PAPERSIZE_A4
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    ws.print_title_rows = f"1:{hdr_row}"
+
+    wb.save(out_path)
+    return out_path
+
+
+def build_karmik_pdf(data, report_date_label, stamp, out_path):
+    """Build a crisp, executive-style PDF with ONLY Employee Name, Check-in Time, and Summary."""
+    doc = SimpleDocTemplate(
+        out_path,
+        pagesize=A4,
+        leftMargin=14 * mm,
+        rightMargin=14 * mm,
+        topMargin=12 * mm,
+        bottomMargin=15 * mm,
+        title=f"Karmik Daily Check-in Report - {report_date_label}",
+    )
+    usable_w = doc.width
+
+    st_title = ParagraphStyle(
+        "KTitle", fontName="Helvetica-Bold", fontSize=15, leading=19, textColor=colors.white
+    )
+    st_sub = ParagraphStyle(
+        "KSub", fontName="Helvetica", fontSize=8.5, leading=11, textColor=colors.HexColor("#CBD5E1")
+    )
+    st_kpi_lbl = ParagraphStyle(
+        "KKpiLbl", fontName="Helvetica-Bold", fontSize=7.2, leading=9, textColor=colors.HexColor("#475569"), alignment=1
+    )
+    st_kpi_val = ParagraphStyle(
+        "KKpiVal", fontName="Helvetica-Bold", fontSize=15, leading=18, textColor=colors.HexColor("#166534"), alignment=1
+    )
+    st_kpi_val_sm = ParagraphStyle(
+        "KKpiValSm", fontName="Helvetica-Bold", fontSize=12, leading=15, textColor=colors.HexColor("#0F172A"), alignment=1
+    )
+    st_reg = ParagraphStyle(
+        "KReg", fontName="Helvetica", fontSize=8, leading=10.5, textColor=colors.HexColor("#334155")
+    )
+    st_hdr_l = ParagraphStyle(
+        "KHdrL", fontName="Helvetica-Bold", fontSize=9.2, leading=11, textColor=colors.white, alignment=0
+    )
+    st_hdr_c = ParagraphStyle(
+        "KHdrC", fontName="Helvetica-Bold", fontSize=9.2, leading=11, textColor=colors.white, alignment=1
+    )
+    st_name = ParagraphStyle(
+        "KName", fontName="Helvetica", fontSize=8.6, leading=10.8, textColor=colors.HexColor("#0F172A"), alignment=0
+    )
+    st_time = ParagraphStyle(
+        "KTime", fontName="Helvetica", fontSize=8.6, leading=10.8, textColor=colors.HexColor("#0F172A"), alignment=1
+    )
+    st_tot_l = ParagraphStyle(
+        "KTotL", fontName="Helvetica-Bold", fontSize=9, leading=11, textColor=colors.HexColor("#1F3A5F"), alignment=0
+    )
+    st_tot_c = ParagraphStyle(
+        "KTotC", fontName="Helvetica-Bold", fontSize=9.5, leading=11, textColor=colors.HexColor("#1F3A5F"), alignment=1
+    )
+
+    story = []
+
+    # Hero banner
+    hero = Table(
+        [
+            [Paragraph("Karmik Daily Check-in Report", st_title)],
+            [Paragraph(f"Date: {report_date_label}   |   Generated: {stamp} IST", st_sub)],
+        ],
+        colWidths=[usable_w],
+    )
+    hero.setStyle(
+        TableStyle([
+            ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor(f"#{NAVY}")),
+            ("LEFTPADDING", (0, 0), (-1, -1), 12),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 12),
+            ("TOPPADDING", (0, 0), (-1, 0), 10),
+            ("BOTTOMPADDING", (0, 0), (-1, 0), 2),
+            ("TOPPADDING", (0, 1), (-1, 1), 0),
+            ("BOTTOMPADDING", (0, 1), (-1, 1), 10),
+        ])
+    )
+    story.append(hero)
+    story.append(Spacer(1, 3.5 * mm))
+
+    # KPI Summary cards
+    active_regions = sum(1 for r in (data.get("regions") or []) if r.get("count", 0) > 0)
+    kpi = Table(
+        [
+            [
+                Paragraph("TOTAL CHECKED IN", st_kpi_lbl),
+                Paragraph("ACTIVE REGIONS", st_kpi_lbl),
+                Paragraph("EARLIEST CHECK-IN", st_kpi_lbl),
+                Paragraph("LATEST CHECK-IN", st_kpi_lbl),
+            ],
+            [
+                Paragraph(str(data["total"]), st_kpi_val),
+                Paragraph(str(active_regions), st_kpi_val_sm),
+                Paragraph(str(data["earliest"]), st_kpi_val_sm),
+                Paragraph(str(data["latest"]), st_kpi_val_sm),
+            ],
+        ],
+        colWidths=[usable_w * 0.30, usable_w * 0.22, usable_w * 0.24, usable_w * 0.24],
+    )
+    kpi.setStyle(
+        TableStyle([
+            ("BACKGROUND", (0, 0), (0, -1), colors.HexColor(f"#{GREEN_BG}")),
+            ("BACKGROUND", (1, 0), (-1, -1), colors.HexColor("#F1F5F9")),
+            ("BOX", (0, 0), (0, -1), 0.7, colors.HexColor("#86EFAC")),
+            ("BOX", (1, 0), (-1, -1), 0.5, colors.HexColor(f"#{BORDER_CLR}")),
+            ("LINEBEFORE", (2, 0), (2, -1), 0.5, colors.HexColor(f"#{BORDER_CLR}")),
+            ("LINEBEFORE", (3, 0), (3, -1), 0.5, colors.HexColor(f"#{BORDER_CLR}")),
+            ("TOPPADDING", (0, 0), (-1, 0), 6),
+            ("BOTTOMPADDING", (0, 0), (-1, 0), 1),
+            ("TOPPADDING", (0, 1), (-1, 1), 1),
+            ("BOTTOMPADDING", (0, 1), (-1, 1), 6),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ])
+    )
+    story.append(kpi)
+    story.append(Spacer(1, 2 * mm))
+
+    # Region summary line
+    reg_box = Table(
+        [[Paragraph(f"<b>Region Breakdown:</b> {_active_region_summary(data.get('regions'))}", st_reg)]],
+        colWidths=[usable_w],
+    )
+    reg_box.setStyle(
+        TableStyle([
+            ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor(f"#{ZEBRA_BG}")),
+            ("BOX", (0, 0), (-1, -1), 0.4, colors.HexColor(f"#{BORDER_CLR}")),
+            ("LEFTPADDING", (0, 0), (-1, -1), 8),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+            ("TOPPADDING", (0, 0), (-1, -1), 4),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+        ])
+    )
+    story.append(reg_box)
+    story.append(Spacer(1, 3.5 * mm))
+
+    # Data table — ONLY Employee Name & Check-in Time
+    tbl_data = [[Paragraph("Employee Name", st_hdr_l), Paragraph("Check-in Time", st_hdr_c)]]
+    rows = data.get("rows") or []
+    for rec in rows:
+        name_safe = str(rec["name"]).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        time_safe = str(rec["time"]).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        tbl_data.append([Paragraph(name_safe, st_name), Paragraph(time_safe, st_time)])
+    if not rows:
+        tbl_data.append([Paragraph("No check-in records found for this date.", st_reg), Paragraph("-", st_time)])
+    tbl_data.append([Paragraph("Total Employees Checked In", st_tot_l), Paragraph(str(data["total"]), st_tot_c)])
+
+    tbl = Table(tbl_data, colWidths=[usable_w * 0.74, usable_w * 0.26], repeatRows=1)
+    style_cmds = [
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor(f"#{HDR_BLUE}")),
+        ("TOPPADDING", (0, 0), (-1, 0), 6),
+        ("BOTTOMPADDING", (0, 0), (-1, 0), 6),
+        ("LEFTPADDING", (0, 0), (-1, -1), 8),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+        ("TOPPADDING", (0, 1), (-1, -1), 4),
+        ("BOTTOMPADDING", (0, 1), (-1, -1), 4),
+        ("GRID", (0, 0), (-1, -1), 0.35, colors.HexColor(f"#{BORDER_CLR}")),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor(f"#{SUMMARY_BG}")),
+        ("LINEABOVE", (0, -1), (-1, -1), 0.8, colors.HexColor(f"#{NAVY}")),
+    ]
+    for r_idx in range(2, len(tbl_data) - 1, 2):
+        style_cmds.append(("BACKGROUND", (0, r_idx), (-1, r_idx), colors.HexColor(f"#{ZEBRA_BG}")))
+    tbl.setStyle(TableStyle(style_cmds))
+    story.append(tbl)
+
+    footer = f"Hasper Work Automation \u2013 Karmik Attendance   |   Generated {stamp} IST"
+    doc.build(
+        story,
+        canvasmaker=lambda *args, **kwargs: _NumberedCanvas(*args, footer_text=footer, **kwargs),
+    )
+    return out_path

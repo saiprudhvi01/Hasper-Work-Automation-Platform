@@ -76,7 +76,13 @@ JOB_META = [
         "extra_crons": [{"hour": 17, "minute": 0}],
     },
 ]
+KARMIK_JOB = {
+    "id": "karmik_checkins",
+    "title": "Karmik Daily Check-ins",
+    "desc": "Downloads check-in exports from all regions on Karmik and builds a clean report with only Employee Name, Check-in Time, and total summary.",
+}
 JOB_BY_ID = {j["id"]: j for j in JOB_META}
+JOB_BY_ID[KARMIK_JOB["id"]] = KARMIK_JOB
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("FLASK_SECRET_KEY") or secrets.token_hex(32)
@@ -88,8 +94,20 @@ _history = deque(maxlen=30)
 _scheduler = None
 _daily_ops_sent_date = None
 _latest_files = {}
+_latest_karmik = None
 _latest_dir = tempfile.mkdtemp(prefix="fleet_latest_")
 atexit.register(lambda: shutil.rmtree(_latest_dir, ignore_errors=True))
+
+
+def _save_karmik_summary(summary):
+    global _latest_karmik
+    if not summary:
+        return
+    with _state_lock:
+        _latest_karmik = {
+            **summary,
+            "updated_at": _now_str(),
+        }
 
 
 def _save_latest_files(job_id, files_dict):
@@ -162,6 +180,8 @@ def _run_job_sync(job_id, trigger="manual", send_mail=True):
     try:
         res = fleet_run.execute_job(job_id, notify_error=notify_err, keep_dir=_latest_dir, send_mail=send_mail)
         _save_latest_files(job_id, res.get("files"))
+        if job_id == "karmik_checkins":
+            _save_karmik_summary(res.get("karmik_summary"))
         if job_id == "daily_ops_1600" and send_mail and res["status"] == "ok":
             _daily_ops_sent_date = today_ist
         _record_finish(job_id, trigger, started_at, res["status"], res["message"])
@@ -185,6 +205,8 @@ def _start_job_async(job_id, trigger="manual", send_mail=True):
         try:
             res = fleet_run.execute_job(job_id, keep_dir=_latest_dir, send_mail=send_mail, notify_error=send_mail)
             _save_latest_files(job_id, res.get("files"))
+            if job_id == "karmik_checkins":
+                _save_karmik_summary(res.get("karmik_summary"))
             if job_id == "daily_ops_1600" and send_mail and res["status"] == "ok":
                 _daily_ops_sent_date = dt.datetime.now(IST).strftime("%Y-%m-%d")
             _record_finish(job_id, trigger, started_at, res["status"], res["message"])
@@ -433,8 +455,25 @@ def api_status():
         "current_job": current,
         "next_runs": _next_runs(),
         "latest_files": _public_latest_files(),
+        "karmik_meta": {
+            "ready": bool(_latest_karmik),
+            "updated_at": _latest_karmik["updated_at"] if _latest_karmik else None,
+            "date_label": _latest_karmik["date_label"] if _latest_karmik else None,
+            "total": _latest_karmik["total"] if _latest_karmik else None,
+        },
         "history": history,
     })
+
+
+@app.route("/api/karmik/latest")
+def api_karmik_latest():
+    err = _require_auth_json()
+    if err:
+        return err
+    with _state_lock:
+        if not _latest_karmik:
+            return jsonify({"ready": False})
+        return jsonify({"ready": True, **_latest_karmik})
 
 
 @app.route("/api/trigger/<job_id>", methods=["POST", "GET"])
@@ -570,7 +609,7 @@ LOGIN_HTML = """<!doctype html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Fleet Reports — Sign In</title>
+  <title>Hasper Work Automation — Sign In</title>
   <style>
     body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:#0f172a; color:#e2e8f0; display:grid; place-items:center; min-height:100vh; }
     .box { width:100%; max-width:360px; background:#1e293b; border:1px solid #334155; border-radius:12px; padding:28px; box-shadow:0 12px 32px rgba(0,0,0,.35); }
@@ -584,7 +623,7 @@ LOGIN_HTML = """<!doctype html>
 </head>
 <body>
   <form class="box" method="post">
-    <h1>Fleet Reports</h1>
+    <h1>Hasper Work Automation</h1>
     <p>Enter your dashboard password to continue.</p>
     {% if error %}<div class="err">{{ error }}</div>{% endif %}
     <input type="password" name="password" placeholder="Dashboard password" required autofocus>
@@ -598,15 +637,43 @@ DASHBOARD_HTML = """<!doctype html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Fleet Reports Control Panel</title>
+  <title>Hasper Work Automation</title>
   <style>
     :root { color-scheme: dark; }
     * { box-sizing: border-box; }
     body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:#0f172a; color:#e2e8f0; }
     .wrap { max-width:980px; margin:0 auto; padding:24px 16px 48px; }
-    header { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; margin-bottom:20px; }
+    header { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; margin-bottom:18px; }
     h1 { margin:0; font-size:24px; }
     .sub { color:#94a3b8; font-size:13px; margin-top:4px; }
+    .nav-tabs { display:flex; gap:10px; margin-bottom:20px; background:#1e293b; border:1px solid #334155; padding:6px; border-radius:12px; }
+    .nav-tab { flex:1; border:0; border-radius:8px; padding:10px 16px; background:transparent; color:#94a3b8; font-weight:700; font-size:14px; cursor:pointer; transition:all .15s ease; }
+    .nav-tab:hover { color:#f8fafc; background:rgba(255,255,255,.04); }
+    .nav-tab.active { background:#2563eb; color:#fff; box-shadow:0 2px 8px rgba(37,99,235,.35); }
+    .tab-pane { display:none; }
+    .tab-pane.active { display:block; }
+    .karmik-hero { background:#1e293b; border:1px solid #334155; border-radius:12px; padding:20px; margin-bottom:18px; }
+    .karmik-hero h2 { margin:0 0 6px; font-size:18px; }
+    .karmik-hero p { margin:0 0 14px; color:#94a3b8; font-size:13px; line-height:1.5; }
+    .karmik-actions { display:flex; flex-wrap:wrap; gap:10px; align-items:center; }
+    .karmik-actions button.send { padding:10px 18px; }
+    .karmik-actions button.gen { flex:0 0 auto; padding:10px 16px; font-size:13px; }
+    .karmik-dl-row { display:flex; flex-wrap:wrap; gap:10px; margin-top:12px; }
+    .karmik-dl-row a.dl { flex:0 0 150px; padding:8px 12px; font-size:13px; }
+    .kpi-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(165px,1fr)); gap:12px; margin-bottom:14px; }
+    .kpi-card { background:#1e293b; border:1px solid #334155; border-radius:10px; padding:14px 16px; }
+    .kpi-card.primary { background:#052e16; border-color:#16a34a; }
+    .kpi-lbl { font-size:11px; color:#94a3b8; text-transform:uppercase; font-weight:700; letter-spacing:.04em; }
+    .kpi-card.primary .kpi-lbl { color:#86efac; }
+    .kpi-val { font-size:24px; font-weight:800; color:#f8fafc; margin-top:4px; }
+    .kpi-card.primary .kpi-val { color:#4ade80; }
+    .kpi-val.sm { font-size:18px; }
+    .reg-chips { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:16px; }
+    .chip { background:#1e293b; border:1px solid #334155; border-radius:999px; padding:5px 12px; font-size:12px; color:#cbd5e1; }
+    .chip strong { color:#f8fafc; }
+    .karmik-search { padding:8px 12px; border-radius:8px; border:1px solid #475569; background:#0f172a; color:#f8fafc; font-size:13px; min-width:220px; }
+    .tbl-scroll { max-height:460px; overflow-y:auto; }
+    .tbl-scroll thead th { position:sticky; top:0; background:#0f172a; z-index:1; }
     .pill { display:inline-flex; align-items:center; gap:6px; padding:6px 12px; border-radius:999px; font-size:12px; font-weight:600; background:#1e293b; border:1px solid #334155; }
     .dot { width:8px; height:8px; border-radius:50%; background:#22c55e; }
     .dot.off { background:#ef4444; }
@@ -669,8 +736,8 @@ DASHBOARD_HTML = """<!doctype html>
   <div class="wrap">
     <header>
       <div>
-        <h1>Fleet Reports Control Panel</h1>
-        <div class="sub">Sending to: <strong>{{ recipient }}</strong> &middot; Charge threshold: <strong>{{ threshold }}%</strong></div>
+        <h1>Hasper Work Automation</h1>
+        <div class="sub">Fleet Reports &amp; Karmik Attendance &middot; Email recipient: <strong>{{ recipient }}</strong></div>
       </div>
       <div>
         <span class="pill" id="sched-pill"><span class="dot {% if not auto_schedule %}off{% endif %}" id="sched-dot"></span><span id="sched-text">Loading...</span></span>
@@ -678,43 +745,103 @@ DASHBOARD_HTML = """<!doctype html>
       </div>
     </header>
 
-    {% if not auth_enabled %}
-      <div class="banner warn">Tip: Set <code>DASHBOARD_PASSWORD</code> in Render Environment variables to lock this dashboard and enable authenticated external triggers.</div>
-    {% endif %}
+    <div class="nav-tabs" role="tablist">
+      <button class="nav-tab active" id="tab-btn-fleet" onclick="switchTab('fleet')">Fleet Reports</button>
+      <button class="nav-tab" id="tab-btn-karmik" onclick="switchTab('karmik')">Karmik Attendance</button>
+    </div>
 
     <div class="banner info" id="toast" style="display:none;"></div>
     <div class="banner busy" id="running-banner"></div>
 
-    <div class="finder">
-      <h3>Find a Vehicle</h3>
-      <form class="finder-row" onsubmit="event.preventDefault(); findVehicle();">
-        <input id="veh-input" type="text" placeholder="Type vehicle number (e.g. 71 or HPL 71)" />
-        <button type="submit">Find</button>
-      </form>
-      <div class="finder-res" id="finder-res"></div>
-    </div>
-
-    <div class="grid">
-      {% for j in jobs %}
-      <div class="card">
-        <h2>{{ j.title }}</h2>
-        <p>{{ j.desc }}</p>
-        <div class="meta">
-          <div>Schedule: <strong>{{ j.schedule_label }}</strong></div>
-          <div>Next auto run: <span data-next="{{ j.id }}">{{ next_runs.get(j.id, 'Off') }}</span></div>
-        </div>
-        <button class="send" data-job="{{ j.id }}" onclick="triggerJob('{{ j.id }}', true)">Send Report Now</button>
-        <button class="gen" data-job="{{ j.id }}" onclick="triggerJob('{{ j.id }}', false)">Generate Only (No Email)</button>
-        <div class="btn-row">
-          <a class="dl xlsx" id="dl-{{ j.id }}-xlsx" href="/api/download/{{ j.id }}/xlsx">&#8595; Excel</a>
-          <a class="dl pdf" id="dl-{{ j.id }}-pdf" href="/api/download/{{ j.id }}/pdf">&#8595; PDF</a>
-        </div>
-        <div class="dl-note" id="dl-note-{{ j.id }}">No file generated yet since restart.</div>
+    <div class="tab-pane active" id="pane-fleet">
+      <div class="finder">
+        <h3>Find a Vehicle</h3>
+        <form class="finder-row" onsubmit="event.preventDefault(); findVehicle();">
+          <input id="veh-input" type="text" placeholder="Type vehicle number (e.g. 71 or HPL 71)" />
+          <button type="submit">Find</button>
+        </form>
+        <div class="finder-res" id="finder-res"></div>
       </div>
-      {% endfor %}
+
+      <div class="grid">
+        {% for j in jobs %}
+        <div class="card">
+          <h2>{{ j.title }}</h2>
+          <p>{{ j.desc }}</p>
+          <div class="meta">
+            <div>Schedule: <strong>{{ j.schedule_label }}</strong></div>
+            <div>Next auto run: <span data-next="{{ j.id }}">{{ next_runs.get(j.id, 'Off') }}</span></div>
+          </div>
+          <button class="send" data-job="{{ j.id }}" onclick="triggerJob('{{ j.id }}', true)">Send Report Now</button>
+          <button class="gen" data-job="{{ j.id }}" onclick="triggerJob('{{ j.id }}', false)">Generate Only (No Email)</button>
+          <div class="btn-row">
+            <a class="dl xlsx" id="dl-{{ j.id }}-xlsx" href="/api/download/{{ j.id }}/xlsx">&#8595; Excel</a>
+            <a class="dl pdf" id="dl-{{ j.id }}-pdf" href="/api/download/{{ j.id }}/pdf">&#8595; PDF</a>
+          </div>
+          <div class="dl-note" id="dl-note-{{ j.id }}">No file generated yet since restart.</div>
+        </div>
+        {% endfor %}
+      </div>
     </div>
 
-    <div class="panel">
+    <div class="tab-pane" id="pane-karmik">
+      <div class="karmik-hero">
+        <h2>Karmik Daily Check-in Report</h2>
+        <p>Automatically downloads check-in exports from all regions on Karmik Attendance and compiles a clean daily report with only <strong>Employee Name</strong>, <strong>Check-in Time</strong>, and a summary of total employees checked in.</p>
+        <div class="karmik-actions">
+          <button class="send" data-job="karmik_checkins" onclick="triggerJob('karmik_checkins', false)">Fetch &amp; Generate Report</button>
+          <button class="gen" data-job="karmik_checkins" onclick="triggerJob('karmik_checkins', true)">Generate &amp; Send Email</button>
+        </div>
+        <div class="karmik-dl-row">
+          <a class="dl xlsx" id="dl-karmik_checkins-xlsx" href="/api/download/karmik_checkins/xlsx">&#8595; Download Excel</a>
+          <a class="dl pdf" id="dl-karmik_checkins-pdf" href="/api/download/karmik_checkins/pdf">&#8595; Download PDF</a>
+        </div>
+        <div class="dl-note" id="dl-note-karmik_checkins" style="margin-top:8px;">No Karmik report generated yet since restart.</div>
+      </div>
+
+      <div id="karmik-summary-wrap" style="display:none;">
+        <div class="kpi-grid">
+          <div class="kpi-card primary">
+            <div class="kpi-lbl">Total Employees Checked In</div>
+            <div class="kpi-val" id="k-total">0</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-lbl">Report Date</div>
+            <div class="kpi-val sm" id="k-date">-</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-lbl">Earliest Check-in</div>
+            <div class="kpi-val sm" id="k-earliest">-</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-lbl">Latest Check-in</div>
+            <div class="kpi-val sm" id="k-latest">-</div>
+          </div>
+        </div>
+
+        <div class="reg-chips" id="k-regions"></div>
+
+        <div class="panel" style="margin-bottom:24px;">
+          <div class="panel-head" style="flex-wrap:wrap; gap:10px;">
+            <h3>Checked-in Employees</h3>
+            <input class="karmik-search" id="k-filter" type="text" placeholder="Filter by employee name..." oninput="renderKarmikRows()" />
+          </div>
+          <div class="tbl-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Employee Name</th>
+                  <th style="width:160px; text-align:center;">Check-in Time</th>
+                </tr>
+              </thead>
+              <tbody id="k-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel" style="margin-top:20px;">
       <div class="panel-head">
         <h3>Recent Runs</h3>
         <span class="sub" id="clock"></span>
@@ -727,6 +854,48 @@ DASHBOARD_HTML = """<!doctype html>
 
   <script>
     let busy = false;
+    let lastKarmikUpdated = null;
+    let karmikRows = [];
+    function switchTab(name) {
+      document.getElementById('tab-btn-fleet').classList.toggle('active', name === 'fleet');
+      document.getElementById('tab-btn-karmik').classList.toggle('active', name === 'karmik');
+      document.getElementById('pane-fleet').classList.toggle('active', name === 'fleet');
+      document.getElementById('pane-karmik').classList.toggle('active', name === 'karmik');
+    }
+    function renderKarmikRows() {
+      const q = (document.getElementById('k-filter').value || '').trim().toLowerCase();
+      const filtered = q ? karmikRows.filter(r => String(r.name || '').toLowerCase().includes(q)) : karmikRows;
+      const tbody = document.getElementById('k-tbody');
+      if (!filtered.length) {
+        tbody.innerHTML = '<tr><td colspan="2" class="empty">No matching employees.</td></tr>';
+        return;
+      }
+      tbody.innerHTML = filtered.map(r =>
+        `<tr><td>${esc(r.name)}</td><td style="text-align:center;">${esc(r.time)}</td></tr>`
+      ).join('');
+    }
+    async function loadKarmikLatest() {
+      try {
+        const res = await fetch('/api/karmik/latest');
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!data.ready) return;
+        document.getElementById('karmik-summary-wrap').style.display = 'block';
+        document.getElementById('k-total').textContent = data.total ?? 0;
+        document.getElementById('k-date').textContent = data.date_label || '-';
+        document.getElementById('k-earliest').textContent = data.earliest || '-';
+        document.getElementById('k-latest').textContent = data.latest || '-';
+        const regs = (data.regions || []).filter(r => r.count > 0);
+        document.getElementById('k-regions').innerHTML = regs.length
+          ? regs.map(r => `<span class="chip">${esc(r.region)}: <strong>${esc(r.count)}</strong></span>`).join('')
+          : '<span class="chip">No check-ins recorded</span>';
+        karmikRows = data.rows || [];
+        renderKarmikRows();
+        lastKarmikUpdated = data.updated_at;
+      } catch (e) {
+        console.error(e);
+      }
+    }
     function esc(s) {
       return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     }
@@ -802,6 +971,11 @@ DASHBOARD_HTML = """<!doctype html>
             note.textContent = `Ready (${anyFile.updated_at})`;
           }
         });
+
+        const km = data.karmik_meta || {};
+        if (km.ready && km.updated_at && km.updated_at !== lastKarmikUpdated) {
+          await loadKarmikLatest();
+        }
 
         const hw = document.getElementById('history-wrap');
         if (!data.history || !data.history.length) {

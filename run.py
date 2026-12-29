@@ -21,9 +21,33 @@ import tempfile
 import traceback
 from zoneinfo import ZoneInfo
 
+import karmik
 import pdf_report
 import reports
 from mailer import send_email
+
+
+def _load_dotenv():
+    """Load key=value pairs from a local .env file without overriding existing env vars."""
+    env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    if not os.path.exists(env_path):
+        return
+    try:
+        with open(env_path, "r", encoding="utf-8") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip().strip('"').strip("'")
+                if k:
+                    os.environ.setdefault(k, v)
+    except Exception:
+        pass
+
+
+_load_dotenv()
 
 IST = ZoneInfo("Asia/Kolkata")
 CHARGE_THRESHOLD = int(os.environ.get("CHARGE_THRESHOLD", "35"))
@@ -185,7 +209,82 @@ JOBS = {
     "distance_1530": job_distance,
     "charge_check": job_charge,
     "daily_ops_1600": None,  # special Reports-section fetcher & styled 21-column builder
+    "karmik_checkins": None,  # Karmik multi-region daily check-in report
 }
+
+
+def _run_karmik_job(csv_override, stamp, out):
+    if csv_override:
+        if os.path.isdir(csv_override):
+            files = [
+                (os.path.splitext(fn)[0], os.path.join(csv_override, fn))
+                for fn in sorted(os.listdir(csv_override))
+                if fn.lower().endswith((".csv", ".xlsx", ".xls"))
+            ]
+        else:
+            files = [("Local", csv_override)]
+        report_date_iso = now_ist().strftime("%Y-%m-%d")
+        downloaded_dir = None
+    else:
+        files, report_date_iso, downloaded_dir = asyncio.run(karmik.download_all_checkins())
+
+    try:
+        report_date_label = dt.datetime.strptime(report_date_iso, "%Y-%m-%d").strftime("%d %B %Y")
+    except Exception:
+        report_date_label = report_date_iso
+
+    data = karmik.load_checkins(files)
+    base_name = safe(f"Karmik_Checkins_{report_date_iso}")
+    xlsx_path = os.path.join(out, f"{base_name}.xlsx")
+    pdf_path = os.path.join(out, f"{base_name}.pdf")
+    karmik.build_karmik_excel(data, report_date_label, stamp, xlsx_path)
+    karmik.build_karmik_pdf(data, report_date_label, stamp, pdf_path)
+
+    attachments = [
+        (xlsx_path, os.path.basename(xlsx_path)),
+        (pdf_path, os.path.basename(pdf_path)),
+    ]
+    active_regions = [r for r in data["regions"] if r["count"] > 0]
+    reg_lines = [f"• {r['region']}: {r['count']}" for r in active_regions]
+    reg_block = "\n".join(reg_lines) if reg_lines else "• No check-ins recorded"
+    wa = (
+        f"*Karmik Daily Check-in Report*\n"
+        f"Date: {report_date_label} | Time: {stamp} IST\n\n"
+        f"Total Employees Checked In: {data['total']}\n"
+        f"Earliest: {data['earliest']} | Latest: {data['latest']}\n\n"
+        f"{reg_block}\n\n"
+        f"Excel & PDF reports attached (Employee Name & Check-in Time)."
+    )
+    reg_html = "".join(
+        f"<li>{html_lib.escape(r['region'])}: <b>{r['count']}</b></li>"
+        for r in active_regions
+    ) or "<li>No check-ins recorded</li>"
+    body = (
+        f"<p><b>Karmik Daily Check-in Report</b></p>"
+        f"<p>Date: {html_lib.escape(report_date_label)} (generated {stamp} IST)</p>"
+        f"<p style='font-size:15px;'>Total Employees Checked In: <b>{data['total']}</b></p>"
+        f"<ul>{reg_html}</ul>"
+        f"<p>Earliest check-in: <b>{html_lib.escape(data['earliest'])}</b> &middot; "
+        f"Latest check-in: <b>{html_lib.escape(data['latest'])}</b></p>"
+        f"{_whatsapp_block(wa)}"
+        f"<p>Attached Excel and PDF contain only <b>Employee Name</b>, <b>Check-in Time</b>, and the summary.</p>"
+    )
+    karmik_summary = {
+        "date_iso": report_date_iso,
+        "date_label": report_date_label,
+        "total": data["total"],
+        "earliest": data["earliest"],
+        "latest": data["latest"],
+        "regions": data["regions"],
+        "rows": data["rows"],
+    }
+    return (
+        f"Karmik Check-in Report - {report_date_label} ({data['total']} Checked In)",
+        body,
+        attachments,
+        downloaded_dir,
+        karmik_summary,
+    )
 
 
 def _run_daily_ops_job(csv_override, stamp, report_date_str, out):
@@ -275,8 +374,13 @@ def execute_job(job_name, csv_override=None, dry_run=False, notify_error=True, k
     report_date_str = now.strftime("%d %B %Y")
     out = tempfile.mkdtemp(prefix="report_")
     downloaded_dir = None
+    karmik_summary = None
     try:
-        if job_name == "daily_ops_1600":
+        if job_name == "karmik_checkins":
+            subject, html, attachments, downloaded_dir, karmik_summary = _run_karmik_job(
+                csv_override, stamp, out
+            )
+        elif job_name == "daily_ops_1600":
             subject, html, attachments, downloaded_dir = _run_daily_ops_job(
                 csv_override, stamp, report_date_str, out
             )
@@ -318,6 +422,7 @@ def execute_job(job_name, csv_override=None, dry_run=False, notify_error=True, k
             return {
                 "status": "ok", "job": job_name, "stamp": stamp,
                 "subject": subject, "message": msg, "files": kept_files,
+                "karmik_summary": karmik_summary,
             }
         if not send_mail:
             names = [n for _, n in attachments]
@@ -326,6 +431,7 @@ def execute_job(job_name, csv_override=None, dry_run=False, notify_error=True, k
             return {
                 "status": "ok", "job": job_name, "stamp": stamp,
                 "subject": subject, "message": msg, "files": kept_files,
+                "karmik_summary": karmik_summary,
             }
         if not report_to:
             raise ValueError("REPORT_TO_EMAIL environment variable is not set")
@@ -335,6 +441,7 @@ def execute_job(job_name, csv_override=None, dry_run=False, notify_error=True, k
         return {
             "status": "ok", "job": job_name, "stamp": stamp,
             "subject": subject, "message_id": msg_id, "message": msg, "files": kept_files,
+            "karmik_summary": karmik_summary,
         }
     except Exception as exc:
         if exc.__class__.__name__ == "ReportNotReadyError" and not notify_error:
@@ -351,7 +458,7 @@ def execute_job(job_name, csv_override=None, dry_run=False, notify_error=True, k
         raise
     finally:
         shutil.rmtree(out, ignore_errors=True)
-        if downloaded_dir and os.path.basename(downloaded_dir).startswith("fleet_"):
+        if downloaded_dir and os.path.basename(downloaded_dir).startswith(("fleet_", "karmik_")):
             shutil.rmtree(downloaded_dir, ignore_errors=True)
 
 

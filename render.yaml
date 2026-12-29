@@ -20,6 +20,12 @@ services:
         sync: false
       - key: SITE_PASSWORD
         sync: false
+      - key: KARMIK_URL
+        value: https://karmik.iverifi.io/attendance
+      - key: KARMIK_USER
+        sync: false
+      - key: KARMIK_PASSWORD
+        sync: false
       - key: EMAIL_PROVIDER
         value: auto
       - key: GMAIL_CLIENT_ID
