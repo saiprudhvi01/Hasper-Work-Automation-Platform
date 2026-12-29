@@ -251,9 +251,12 @@ def _run_karmik_job(csv_override, stamp, out):
         f"*Karmik Daily Check-in Report*\n"
         f"Date: {report_date_label} | Time: {stamp} IST\n\n"
         f"Total Employees Checked In: {data['total']}\n"
+        f"Supervisors: {data['supervisors']} | Drivers: {data['drivers']}"
+        + (f" | Unspecified: {data['other_roles']}" if data['other_roles'] else "")
+        + f"\n"
         f"Earliest: {data['earliest']} | Latest: {data['latest']}\n\n"
         f"{reg_block}\n\n"
-        f"Excel & PDF reports attached (Employee Name, Region & Check-in Time)."
+        f"Excel & PDF reports attached (Emp No, Employee Name, Role, Region & Check-in Time)."
     )
     reg_html = "".join(
         f"<li>{html_lib.escape(r['region'])}: <b>{r['count']}</b></li>"
@@ -263,16 +266,22 @@ def _run_karmik_job(csv_override, stamp, out):
         f"<p><b>Karmik Daily Check-in Report</b></p>"
         f"<p>Date: {html_lib.escape(report_date_label)} (generated {stamp} IST)</p>"
         f"<p style='font-size:15px;'>Total Employees Checked In: <b>{data['total']}</b></p>"
+        f"<p>Supervisors: <b>{data['supervisors']}</b> &middot; Drivers: <b>{data['drivers']}</b>"
+        + (f" &middot; Unspecified/Other: <b>{data['other_roles']}</b>" if data['other_roles'] else "")
+        + f"</p>"
         f"<ul>{reg_html}</ul>"
         f"<p>Earliest check-in: <b>{html_lib.escape(data['earliest'])}</b> &middot; "
         f"Latest check-in: <b>{html_lib.escape(data['latest'])}</b></p>"
         f"{_whatsapp_block(wa)}"
-        f"<p>Attached Excel and PDF contain <b>Employee Name</b>, <b>Region</b>, <b>Check-in Time</b>, and the summary.</p>"
+        f"<p>Attached Excel and PDF contain <b>Emp No</b>, <b>Employee Name</b>, <b>Role</b>, <b>Region</b>, <b>Check-in Time</b>, and the summary.</p>"
     )
     karmik_summary = {
         "date_iso": report_date_iso,
         "date_label": report_date_label,
         "total": data["total"],
+        "supervisors": data["supervisors"],
+        "drivers": data["drivers"],
+        "other_roles": data["other_roles"],
         "earliest": data["earliest"],
         "latest": data["latest"],
         "regions": data["regions"],

@@ -22,7 +22,7 @@ import pandas as pd
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from playwright.async_api import async_playwright
 from reportlab.lib import colors
-from reportlab.lib.pagesizes import A4
+from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
@@ -70,6 +70,23 @@ def _region_colors(region_name):
     return _FALLBACK_REGION_COLORS[idx]
 
 
+def _role_colors(role_str):
+    """Colour badge for Role column (Supervisor, Driver, or other/blank)."""
+    key = str(role_str or "").strip().lower()
+    if "supervisor" in key:
+        return ("EDE9FE", "5B21B6")  # soft purple
+    if "driver" in key:
+        return ("E0F2FE", "0369A1")  # soft sky blue
+    if key in ("", "-"):
+        return ("F1F5F9", "64748B")  # muted slate
+    return ("FEF3C7", "92400E")      # soft amber for other roles
+
+
+def _fmt_role(raw_role):
+    s = str(raw_role or "").strip()
+    if not s or s.lower() == "nan":
+        return "-"
+    return s.title()
 def _time_colors(time_str):
     """Subtle check-in time tint: early/on-time green, morning blue, late rose."""
     sort_k = _time_sort_key(time_str)
@@ -304,10 +321,10 @@ def _read_table(path):
 
 
 def load_checkins(files):
-    """Combine downloaded region exports into clean (Employee Name, Check-in Time) data.
+    """Combine downloaded region exports into clean check-in records.
 
     `files` is a list of (region_name, file_path) tuples.
-    Returns a dict with keys: total, regions, earliest, latest, rows.
+    Returns a dict with keys: total, drivers, supervisors, other_roles, regions, earliest, latest, rows.
     """
     seen_keys = set()
     records = []
@@ -320,7 +337,8 @@ def load_checkins(files):
         cols = list(raw.columns)
         name_col = _col_opt(cols, "Employee Name", "Emp Name", "Name")
         time_col = _col_opt(cols, "Check-in Time", "Check In Time", "Check-in", "Checkin Time")
-        code_col = _col_opt(cols, "Employee Code", "Emp Code", "Code", "ID")
+        code_col = _col_opt(cols, "Employee Code", "Emp Code", "Emp No", "Code", "ID")
+        role_col = _col_opt(cols, "Position", "Role", "Designation")
         if not name_col or not time_col:
             raise KeyError(
                 f"Expected 'Employee Name' and 'Check-in Time' columns in {os.path.basename(path)}; found {cols}"
@@ -341,6 +359,9 @@ def load_checkins(files):
             emp_code = str(row_map.get(code_col) or "").strip() if code_col else ""
             if emp_code.lower() == "nan":
                 emp_code = ""
+            emp_no = emp_code or "-"
+
+            role_label = _fmt_role(row_map.get(role_col) if role_col else "")
 
             # Deduplicate exact duplicate exports while preserving distinct employees with the same name
             dedup_key = (region_name.lower(), emp_code.lower(), emp_name.lower(), check_in)
@@ -348,7 +369,13 @@ def load_checkins(files):
                 continue
             seen_keys.add(dedup_key)
 
-            records.append({"name": emp_name, "region": region_name, "time": check_in})
+            records.append({
+                "emp_no": emp_no,
+                "name": emp_name,
+                "role": role_label,
+                "region": region_name,
+                "time": check_in,
+            })
             reg_count += 1
 
         region_counts.append({"region": region_name, "count": reg_count})
@@ -358,8 +385,15 @@ def load_checkins(files):
     earliest = times_sorted[0] if times_sorted else "-"
     latest = times_sorted[-1] if times_sorted else "-"
 
+    drivers = sum(1 for r in records if "driver" in r["role"].lower())
+    supervisors = sum(1 for r in records if "supervisor" in r["role"].lower())
+    other_roles = len(records) - drivers - supervisors
+
     return {
         "total": len(records),
+        "drivers": drivers,
+        "supervisors": supervisors,
+        "other_roles": other_roles,
         "regions": region_counts,
         "earliest": earliest,
         "latest": latest,
@@ -375,14 +409,14 @@ def _active_region_summary(regions):
 
 
 def build_karmik_excel(data, report_date_label, stamp, out_path):
-    """Build a styled Excel workbook with Employee Name, Region, Check-in Time, and Summary."""
+    """Build a styled Excel workbook with Emp No, Employee Name, Role, Region, Check-in Time, and Summary."""
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Check-ins"
     ws.views.sheetView[0].showGridLines = True
 
     # Title banner (Row 1)
-    ws.merge_cells("A1:C1")
+    ws.merge_cells("A1:E1")
     t = ws["A1"]
     t.value = "Karmik Daily Check-in Report"
     t.font = Font(name="Arial", size=14, bold=True, color="FFFFFF")
@@ -391,7 +425,7 @@ def build_karmik_excel(data, report_date_label, stamp, out_path):
     ws.row_dimensions[1].height = 28
 
     # Subtitle (Row 2)
-    ws.merge_cells("A2:C2")
+    ws.merge_cells("A2:E2")
     sub = ws["A2"]
     sub.value = f"Date: {report_date_label}   |   Generated: {stamp} IST"
     sub.font = Font(name="Arial", size=9.5, italic=True, color="334155")
@@ -399,24 +433,36 @@ def build_karmik_excel(data, report_date_label, stamp, out_path):
     sub.alignment = Alignment(horizontal="left", vertical="center", indent=1)
     ws.row_dimensions[2].height = 19
 
-    # Summary row (Row 3)
+    # Summary KPI row (Row 3)
     ws.merge_cells("A3:B3")
-    ws["A3"].value = "Total Employees Checked In"
+    ws["A3"].value = f"Total Employees Checked In:  {int(data['total'])}"
     ws["A3"].font = Font(name="Arial", size=11, bold=True, color=GREEN_FG)
     ws["A3"].fill = PatternFill("solid", start_color=GREEN_BG, end_color=GREEN_BG)
     ws["A3"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
     ws["A3"].border = BORDER
     ws["B3"].border = BORDER
 
-    ws["C3"].value = int(data["total"])
-    ws["C3"].font = Font(name="Arial", size=13, bold=True, color=GREEN_FG)
-    ws["C3"].fill = PatternFill("solid", start_color=GREEN_BG, end_color=GREEN_BG)
+    ws["C3"].value = f"Supervisors: {int(data.get('supervisors', 0))}"
+    ws["C3"].font = Font(name="Arial", size=10, bold=True, color="5B21B6")
+    ws["C3"].fill = PatternFill("solid", start_color="EDE9FE", end_color="EDE9FE")
     ws["C3"].alignment = Alignment(horizontal="center", vertical="center")
     ws["C3"].border = BORDER
+
+    ws["D3"].value = f"Drivers: {int(data.get('drivers', 0))}"
+    ws["D3"].font = Font(name="Arial", size=10, bold=True, color="0369A1")
+    ws["D3"].fill = PatternFill("solid", start_color="E0F2FE", end_color="E0F2FE")
+    ws["D3"].alignment = Alignment(horizontal="center", vertical="center")
+    ws["D3"].border = BORDER
+
+    ws["E3"].value = f"Other / Blank: {int(data.get('other_roles', 0))}"
+    ws["E3"].font = Font(name="Arial", size=9.5, bold=True, color="475569")
+    ws["E3"].fill = PatternFill("solid", start_color="F1F5F9", end_color="F1F5F9")
+    ws["E3"].alignment = Alignment(horizontal="center", vertical="center")
+    ws["E3"].border = BORDER
     ws.row_dimensions[3].height = 24
 
     # Compact region breakdown summary (Row 4)
-    ws.merge_cells("A4:C4")
+    ws.merge_cells("A4:E4")
     reg_cell = ws["A4"]
     reg_cell.value = (
         f"Regions: {_active_region_summary(data.get('regions'))}   "
@@ -425,28 +471,32 @@ def build_karmik_excel(data, report_date_label, stamp, out_path):
     reg_cell.font = Font(name="Arial", size=9, color="334155")
     reg_cell.fill = PatternFill("solid", start_color=ZEBRA_BG, end_color=ZEBRA_BG)
     reg_cell.alignment = Alignment(horizontal="left", vertical="center", indent=1, wrap_text=True)
-    for col_i in (1, 2, 3):
+    for col_i in range(1, 6):
         ws.cell(4, col_i).border = BORDER
     ws.row_dimensions[4].height = 18
 
     # Colour legend row (Row 5)
+    ws.merge_cells("A5:B5")
     ws["A5"].value = "Check-in Time Key:  Green = Before 06:30"
     ws["A5"].font = Font(name="Arial", size=8.5, bold=True, color="065F46")
     ws["A5"].fill = PatternFill("solid", start_color="ECFDF5", end_color="ECFDF5")
     ws["A5"].alignment = Alignment(horizontal="center", vertical="center")
     ws["A5"].border = BORDER
-
-    ws["B5"].value = "Blue = 06:30 – 08:59"
-    ws["B5"].font = Font(name="Arial", size=8.5, bold=True, color="075985")
-    ws["B5"].fill = PatternFill("solid", start_color="F0F9FF", end_color="F0F9FF")
-    ws["B5"].alignment = Alignment(horizontal="center", vertical="center")
     ws["B5"].border = BORDER
 
-    ws["C5"].value = "Red = 09:00+"
-    ws["C5"].font = Font(name="Arial", size=8.5, bold=True, color="9F1239")
-    ws["C5"].fill = PatternFill("solid", start_color="FFF1F2", end_color="FFF1F2")
+    ws.merge_cells("C5:D5")
+    ws["C5"].value = "Blue = 06:30 – 08:59"
+    ws["C5"].font = Font(name="Arial", size=8.5, bold=True, color="075985")
+    ws["C5"].fill = PatternFill("solid", start_color="F0F9FF", end_color="F0F9FF")
     ws["C5"].alignment = Alignment(horizontal="center", vertical="center")
     ws["C5"].border = BORDER
+    ws["D5"].border = BORDER
+
+    ws["E5"].value = "Red = 09:00+"
+    ws["E5"].font = Font(name="Arial", size=8.5, bold=True, color="9F1239")
+    ws["E5"].fill = PatternFill("solid", start_color="FFF1F2", end_color="FFF1F2")
+    ws["E5"].alignment = Alignment(horizontal="center", vertical="center")
+    ws["E5"].border = BORDER
     ws.row_dimensions[5].height = 17
 
     # Blank spacer (Row 6)
@@ -454,7 +504,7 @@ def build_karmik_excel(data, report_date_label, stamp, out_path):
 
     # Table header (Row 7)
     hdr_row = 7
-    headers = ["Employee Name", "Region", "Check-in Time"]
+    headers = ["Emp No", "Employee Name", "Role", "Region", "Check-in Time"]
     hdr_fill = PatternFill("solid", start_color=HDR_BLUE, end_color=HDR_BLUE)
     hdr_font = Font(name="Arial", size=10.5, bold=True, color="FFFFFF")
     for col_idx, label in enumerate(headers, 1):
@@ -463,14 +513,15 @@ def build_karmik_excel(data, report_date_label, stamp, out_path):
         c.font = hdr_font
         c.border = BORDER
         c.alignment = Alignment(
-            horizontal="left" if col_idx == 1 else "center",
+            horizontal="left" if col_idx == 2 else "center",
             vertical="center",
-            indent=1 if col_idx == 1 else 0,
+            indent=1 if col_idx == 2 else 0,
         )
     ws.row_dimensions[hdr_row].height = 22
 
     # Data rows
-    body_font = Font(name="Arial", size=10, color="0F172A")
+    body_font = Font(name="Arial", size=9.8, color="0F172A")
+    code_font = Font(name="Arial", size=9.2, color="334155")
     zebra_fill = PatternFill("solid", start_color=ZEBRA_BG, end_color=ZEBRA_BG)
     white_fill = PatternFill("solid", start_color="FFFFFF", end_color="FFFFFF")
 
@@ -479,28 +530,42 @@ def build_karmik_excel(data, report_date_label, stamp, out_path):
     for i, rec in enumerate(rows):
         r = start_row + i
         row_fill = zebra_fill if i % 2 == 1 else white_fill
+        role_name = rec.get("role", "-")
         reg_name = rec.get("region", "-")
+        role_bg, role_fg = _role_colors(role_name)
         reg_bg, reg_fg = _region_colors(reg_name)
         tm_bg, tm_fg = _time_colors(rec["time"])
 
-        c1 = ws.cell(r, 1, rec["name"])
-        c2 = ws.cell(r, 2, reg_name)
-        c3 = ws.cell(r, 3, rec["time"])
+        c1 = ws.cell(r, 1, rec.get("emp_no", "-"))
+        c2 = ws.cell(r, 2, rec["name"])
+        c3 = ws.cell(r, 3, role_name)
+        c4 = ws.cell(r, 4, reg_name)
+        c5 = ws.cell(r, 5, rec["time"])
 
-        c1.font = body_font
+        c1.font = code_font
         c1.fill = row_fill
         c1.border = BORDER
-        c1.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+        c1.alignment = Alignment(horizontal="center", vertical="center")
 
-        c2.font = Font(name="Arial", size=9.5, bold=True, color=reg_fg)
-        c2.fill = PatternFill("solid", start_color=reg_bg, end_color=reg_bg)
+        c2.font = body_font
+        c2.fill = row_fill
         c2.border = BORDER
-        c2.alignment = Alignment(horizontal="center", vertical="center")
+        c2.alignment = Alignment(horizontal="left", vertical="center", indent=1)
 
-        c3.font = Font(name="Arial", size=9.5, bold=True, color=tm_fg)
-        c3.fill = PatternFill("solid", start_color=tm_bg, end_color=tm_bg)
+        c3.font = Font(name="Arial", size=9.2, bold=True, color=role_fg)
+        c3.fill = PatternFill("solid", start_color=role_bg, end_color=role_bg)
         c3.border = BORDER
         c3.alignment = Alignment(horizontal="center", vertical="center")
+
+        c4.font = Font(name="Arial", size=9.5, bold=True, color=reg_fg)
+        c4.fill = PatternFill("solid", start_color=reg_bg, end_color=reg_bg)
+        c4.border = BORDER
+        c4.alignment = Alignment(horizontal="center", vertical="center")
+
+        c5.font = Font(name="Arial", size=9.5, bold=True, color=tm_fg)
+        c5.fill = PatternFill("solid", start_color=tm_bg, end_color=tm_bg)
+        c5.border = BORDER
+        c5.alignment = Alignment(horizontal="center", vertical="center")
 
         ws.row_dimensions[r].height = 19
 
@@ -509,15 +574,15 @@ def build_karmik_excel(data, report_date_label, stamp, out_path):
     tot_row = start_row + len(rows)
     tot_fill = PatternFill("solid", start_color=SUMMARY_BG, end_color=SUMMARY_BG)
     tot_font = Font(name="Arial", size=10, bold=True, color=NAVY)
-    ws.merge_cells(start_row=tot_row, start_column=1, end_row=tot_row, end_column=2)
+    ws.merge_cells(start_row=tot_row, start_column=1, end_row=tot_row, end_column=4)
     c_lbl = ws.cell(tot_row, 1, "Total Employees Checked In")
-    c_mid = ws.cell(tot_row, 2)
     c_val = ws.cell(
         tot_row,
-        3,
-        f"=COUNTA(A{start_row}:A{end_data_row})" if rows else 0,
+        5,
+        f"=COUNTA(B{start_row}:B{end_data_row})" if rows else 0,
     )
-    for c in (c_lbl, c_mid, c_val):
+    for col_i in range(1, 6):
+        c = ws.cell(tot_row, col_i)
         c.fill = tot_fill
         c.font = tot_font
         c.border = BORDER
@@ -525,14 +590,16 @@ def build_karmik_excel(data, report_date_label, stamp, out_path):
     c_val.alignment = Alignment(horizontal="center", vertical="center")
     ws.row_dimensions[tot_row].height = 22
 
-    ws.column_dimensions["A"].width = 40
-    ws.column_dimensions["B"].width = 20
+    ws.column_dimensions["A"].width = 24
+    ws.column_dimensions["B"].width = 36
     ws.column_dimensions["C"].width = 18
+    ws.column_dimensions["D"].width = 18
+    ws.column_dimensions["E"].width = 18
     ws.freeze_panes = f"A{start_row}"
     if rows:
-        ws.auto_filter.ref = f"A{hdr_row}:C{end_data_row}"
+        ws.auto_filter.ref = f"A{hdr_row}:E{end_data_row}"
 
-    ws.page_setup.orientation = ws.ORIENTATION_PORTRAIT
+    ws.page_setup.orientation = ws.ORIENTATION_LANDSCAPE
     ws.page_setup.paperSize = ws.PAPERSIZE_A4
     ws.sheet_properties.pageSetUpPr.fitToPage = True
     ws.page_setup.fitToWidth = 1
@@ -544,14 +611,14 @@ def build_karmik_excel(data, report_date_label, stamp, out_path):
 
 
 def build_karmik_pdf(data, report_date_label, stamp, out_path):
-    """Build a crisp, colour-coded PDF with Employee Name, Region, Check-in Time, and Summary."""
+    """Build a crisp, colour-coded landscape PDF with Emp No, Employee Name, Role, Region, Check-in Time."""
     doc = SimpleDocTemplate(
         out_path,
-        pagesize=A4,
-        leftMargin=14 * mm,
-        rightMargin=14 * mm,
-        topMargin=12 * mm,
-        bottomMargin=15 * mm,
+        pagesize=landscape(A4),
+        leftMargin=12 * mm,
+        rightMargin=12 * mm,
+        topMargin=11 * mm,
+        bottomMargin=14 * mm,
         title=f"Karmik Daily Check-in Report - {report_date_label}",
     )
     usable_w = doc.width
@@ -563,10 +630,16 @@ def build_karmik_pdf(data, report_date_label, stamp, out_path):
         "KSub", fontName="Helvetica", fontSize=8.5, leading=11, textColor=colors.HexColor("#CBD5E1")
     )
     st_kpi_lbl = ParagraphStyle(
-        "KKpiLbl", fontName="Helvetica-Bold", fontSize=7.2, leading=9, textColor=colors.HexColor("#475569"), alignment=1
+        "KKpiLbl", fontName="Helvetica-Bold", fontSize=7, leading=8.8, textColor=colors.HexColor("#475569"), alignment=1
     )
     st_kpi_val = ParagraphStyle(
         "KKpiVal", fontName="Helvetica-Bold", fontSize=15, leading=18, textColor=colors.HexColor("#166534"), alignment=1
+    )
+    st_kpi_val_purp = ParagraphStyle(
+        "KKpiValPurp", fontName="Helvetica-Bold", fontSize=13, leading=16, textColor=colors.HexColor("#5B21B6"), alignment=1
+    )
+    st_kpi_val_sky = ParagraphStyle(
+        "KKpiValSky", fontName="Helvetica-Bold", fontSize=13, leading=16, textColor=colors.HexColor("#0369A1"), alignment=1
     )
     st_kpi_val_blue = ParagraphStyle(
         "KKpiValBlue", fontName="Helvetica-Bold", fontSize=12.5, leading=15, textColor=colors.HexColor("#1E40AF"), alignment=1
@@ -581,7 +654,7 @@ def build_karmik_pdf(data, report_date_label, stamp, out_path):
         "KReg", fontName="Helvetica", fontSize=8, leading=10.5, textColor=colors.HexColor("#334155")
     )
     st_key = ParagraphStyle(
-        "KKey", fontName="Helvetica-Bold", fontSize=7.5, leading=9.5, alignment=1
+        "KKey", fontName="Helvetica-Bold", fontSize=7.6, leading=9.5, alignment=1
     )
     st_hdr_l = ParagraphStyle(
         "KHdrL", fontName="Helvetica-Bold", fontSize=9.2, leading=11, textColor=colors.white, alignment=0
@@ -589,14 +662,17 @@ def build_karmik_pdf(data, report_date_label, stamp, out_path):
     st_hdr_c = ParagraphStyle(
         "KHdrC", fontName="Helvetica-Bold", fontSize=9.2, leading=11, textColor=colors.white, alignment=1
     )
+    st_code = ParagraphStyle(
+        "KCode", fontName="Helvetica", fontSize=8, leading=10, textColor=colors.HexColor("#334155"), alignment=1
+    )
     st_name = ParagraphStyle(
-        "KName", fontName="Helvetica", fontSize=8.5, leading=10.6, textColor=colors.HexColor("#0F172A"), alignment=0
+        "KName", fontName="Helvetica", fontSize=8.6, leading=10.6, textColor=colors.HexColor("#0F172A"), alignment=0
     )
     st_tot_l = ParagraphStyle(
-        "KTotL", fontName="Helvetica-Bold", fontSize=9, leading=11, textColor=colors.HexColor("#1F3A5F"), alignment=0
+        "KTotL", fontName="Helvetica-Bold", fontSize=9.2, leading=11, textColor=colors.HexColor("#1F3A5F"), alignment=0
     )
     st_tot_c = ParagraphStyle(
-        "KTotC", fontName="Helvetica-Bold", fontSize=9.5, leading=11, textColor=colors.HexColor("#1F3A5F"), alignment=1
+        "KTotC", fontName="Helvetica-Bold", fontSize=9.8, leading=11.5, textColor=colors.HexColor("#1F3A5F"), alignment=1
     )
 
     story = []
@@ -614,48 +690,59 @@ def build_karmik_pdf(data, report_date_label, stamp, out_path):
             ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor(f"#{NAVY}")),
             ("LEFTPADDING", (0, 0), (-1, -1), 12),
             ("RIGHTPADDING", (0, 0), (-1, -1), 12),
-            ("TOPPADDING", (0, 0), (-1, 0), 10),
+            ("TOPPADDING", (0, 0), (-1, 0), 9),
             ("BOTTOMPADDING", (0, 0), (-1, 0), 2),
             ("TOPPADDING", (0, 1), (-1, 1), 0),
-            ("BOTTOMPADDING", (0, 1), (-1, 1), 10),
+            ("BOTTOMPADDING", (0, 1), (-1, 1), 9),
         ])
     )
     story.append(hero)
     story.append(Spacer(1, 3 * mm))
 
-    # Colour-coded KPI Summary cards
+    # Colour-coded KPI Summary cards (6 cards across landscape width)
     active_regions = sum(1 for r in (data.get("regions") or []) if r.get("count", 0) > 0)
     kpi = Table(
         [
             [
                 Paragraph("TOTAL CHECKED IN", st_kpi_lbl),
+                Paragraph("SUPERVISORS", st_kpi_lbl),
+                Paragraph("DRIVERS", st_kpi_lbl),
                 Paragraph("ACTIVE REGIONS", st_kpi_lbl),
                 Paragraph("EARLIEST CHECK-IN", st_kpi_lbl),
                 Paragraph("LATEST CHECK-IN", st_kpi_lbl),
             ],
             [
                 Paragraph(str(data["total"]), st_kpi_val),
+                Paragraph(str(data.get("supervisors", 0)), st_kpi_val_purp),
+                Paragraph(str(data.get("drivers", 0)), st_kpi_val_sky),
                 Paragraph(str(active_regions), st_kpi_val_blue),
                 Paragraph(str(data["earliest"]), st_kpi_val_teal),
                 Paragraph(str(data["latest"]), st_kpi_val_amber),
             ],
         ],
-        colWidths=[usable_w * 0.30, usable_w * 0.22, usable_w * 0.24, usable_w * 0.24],
+        colWidths=[
+            usable_w * 0.19, usable_w * 0.15, usable_w * 0.15,
+            usable_w * 0.15, usable_w * 0.18, usable_w * 0.18,
+        ],
     )
     kpi.setStyle(
         TableStyle([
             ("BACKGROUND", (0, 0), (0, -1), colors.HexColor(f"#{GREEN_BG}")),
-            ("BACKGROUND", (1, 0), (1, -1), colors.HexColor("#DBEAFE")),
-            ("BACKGROUND", (2, 0), (2, -1), colors.HexColor("#ECFDF5")),
-            ("BACKGROUND", (3, 0), (3, -1), colors.HexColor("#FEF3C7")),
+            ("BACKGROUND", (1, 0), (1, -1), colors.HexColor("#EDE9FE")),
+            ("BACKGROUND", (2, 0), (2, -1), colors.HexColor("#E0F2FE")),
+            ("BACKGROUND", (3, 0), (3, -1), colors.HexColor("#DBEAFE")),
+            ("BACKGROUND", (4, 0), (4, -1), colors.HexColor("#ECFDF5")),
+            ("BACKGROUND", (5, 0), (5, -1), colors.HexColor("#FEF3C7")),
             ("BOX", (0, 0), (0, -1), 0.7, colors.HexColor("#86EFAC")),
-            ("BOX", (1, 0), (1, -1), 0.7, colors.HexColor("#93C5FD")),
-            ("BOX", (2, 0), (2, -1), 0.7, colors.HexColor("#6EE7B7")),
-            ("BOX", (3, 0), (3, -1), 0.7, colors.HexColor("#FCD34D")),
-            ("TOPPADDING", (0, 0), (-1, 0), 6),
+            ("BOX", (1, 0), (1, -1), 0.7, colors.HexColor("#C4B5FD")),
+            ("BOX", (2, 0), (2, -1), 0.7, colors.HexColor("#7DD3FC")),
+            ("BOX", (3, 0), (3, -1), 0.7, colors.HexColor("#93C5FD")),
+            ("BOX", (4, 0), (4, -1), 0.7, colors.HexColor("#6EE7B7")),
+            ("BOX", (5, 0), (5, -1), 0.7, colors.HexColor("#FCD34D")),
+            ("TOPPADDING", (0, 0), (-1, 0), 5.5),
             ("BOTTOMPADDING", (0, 0), (-1, 0), 1),
             ("TOPPADDING", (0, 1), (-1, 1), 1),
-            ("BOTTOMPADDING", (0, 1), (-1, 1), 6),
+            ("BOTTOMPADDING", (0, 1), (-1, 1), 5.5),
             ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
         ])
     )
@@ -668,8 +755,8 @@ def build_karmik_pdf(data, report_date_label, stamp, out_path):
         chip_cells = []
         chip_styles = [
             ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-            ("TOPPADDING", (0, 0), (-1, -1), 4),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+            ("TOPPADDING", (0, 0), (-1, -1), 3.5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 3.5),
             ("LEFTPADDING", (0, 0), (-1, -1), 4),
             ("RIGHTPADDING", (0, 0), (-1, -1), 4),
         ]
@@ -688,59 +775,75 @@ def build_karmik_pdf(data, report_date_label, stamp, out_path):
         story.append(reg_tbl)
         story.append(Spacer(1, 1.8 * mm))
 
-    # Check-in time colour key bar
+    # Check-in time & role colour key bar
+    other_cnt = int(data.get("other_roles", 0))
+    other_lbl = f"Unspecified / Other Role: {other_cnt}" if other_cnt else "All Roles Specified"
     key_tbl = Table(
         [[
-            Paragraph("<font color='#065F46'>Before 06:30</font>", st_key),
-            Paragraph("<font color='#075985'>06:30 – 08:59</font>", st_key),
-            Paragraph("<font color='#9F1239'>09:00 onwards</font>", st_key),
+            Paragraph("<font color='#065F46'>Time: Before 06:30</font>", st_key),
+            Paragraph("<font color='#075985'>Time: 06:30 – 08:59</font>", st_key),
+            Paragraph("<font color='#9F1239'>Time: 09:00 onwards</font>", st_key),
+            Paragraph(f"<font color='#475569'>{other_lbl}</font>", st_key),
         ]],
-        colWidths=[usable_w / 3.0] * 3,
+        colWidths=[usable_w * 0.24, usable_w * 0.24, usable_w * 0.24, usable_w * 0.28],
     )
     key_tbl.setStyle(
         TableStyle([
             ("BACKGROUND", (0, 0), (0, 0), colors.HexColor("#ECFDF5")),
             ("BACKGROUND", (1, 0), (1, 0), colors.HexColor("#F0F9FF")),
             ("BACKGROUND", (2, 0), (2, 0), colors.HexColor("#FFF1F2")),
+            ("BACKGROUND", (3, 0), (3, 0), colors.HexColor("#F1F5F9")),
             ("BOX", (0, 0), (-1, -1), 0.4, colors.HexColor(f"#{BORDER_CLR}")),
             ("INNERGRID", (0, 0), (-1, -1), 0.4, colors.HexColor(f"#{BORDER_CLR}")),
-            ("TOPPADDING", (0, 0), (-1, -1), 3),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+            ("TOPPADDING", (0, 0), (-1, -1), 2.8),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 2.8),
         ])
     )
     story.append(key_tbl)
-    story.append(Spacer(1, 3 * mm))
+    story.append(Spacer(1, 2.8 * mm))
 
-    # Data table — Employee Name | Region | Check-in Time
+    # Data table — Emp No | Employee Name | Role | Region | Check-in Time
     tbl_data = [[
+        Paragraph("Emp No", st_hdr_c),
         Paragraph("Employee Name", st_hdr_l),
+        Paragraph("Role", st_hdr_c),
         Paragraph("Region", st_hdr_c),
         Paragraph("Check-in Time", st_hdr_c),
     ]]
     style_cmds = [
         ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor(f"#{HDR_BLUE}")),
-        ("TOPPADDING", (0, 0), (-1, 0), 6),
-        ("BOTTOMPADDING", (0, 0), (-1, 0), 6),
-        ("LEFTPADDING", (0, 0), (-1, -1), 7),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 7),
-        ("TOPPADDING", (0, 1), (-1, -1), 3.6),
-        ("BOTTOMPADDING", (0, 1), (-1, -1), 3.6),
+        ("TOPPADDING", (0, 0), (-1, 0), 5.5),
+        ("BOTTOMPADDING", (0, 0), (-1, 0), 5.5),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+        ("TOPPADDING", (0, 1), (-1, -1), 3.4),
+        ("BOTTOMPADDING", (0, 1), (-1, -1), 3.4),
         ("GRID", (0, 0), (-1, -1), 0.35, colors.HexColor(f"#{BORDER_CLR}")),
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
     ]
 
+    role_styles = {}
     reg_styles = {}
     tm_styles = {}
     rows = data.get("rows") or []
     for idx, rec in enumerate(rows, start=1):
+        emp_safe = str(rec.get("emp_no", "-")).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         name_safe = str(rec["name"]).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        role_raw = str(rec.get("role", "-"))
+        role_safe = role_raw.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         reg_raw = str(rec.get("region", "-"))
         reg_safe = reg_raw.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         time_safe = str(rec["time"]).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
+        role_bg, role_fg = _role_colors(role_raw)
         reg_bg, reg_fg = _region_colors(reg_raw)
         tm_bg, tm_fg = _time_colors(rec["time"])
 
+        if role_fg not in role_styles:
+            role_styles[role_fg] = ParagraphStyle(
+                f"KRole_{role_fg}", fontName="Helvetica-Bold", fontSize=7.8, leading=9.8,
+                textColor=colors.HexColor(f"#{role_fg}"), alignment=1,
+            )
         if reg_fg not in reg_styles:
             reg_styles[reg_fg] = ParagraphStyle(
                 f"KReg_{reg_fg}", fontName="Helvetica-Bold", fontSize=8, leading=10,
@@ -748,42 +851,59 @@ def build_karmik_pdf(data, report_date_label, stamp, out_path):
             )
         if tm_fg not in tm_styles:
             tm_styles[tm_fg] = ParagraphStyle(
-                f"KTm_{tm_fg}", fontName="Helvetica-Bold", fontSize=8.3, leading=10.2,
+                f"KTm_{tm_fg}", fontName="Helvetica-Bold", fontSize=8.2, leading=10.2,
                 textColor=colors.HexColor(f"#{tm_fg}"), alignment=1,
             )
 
         tbl_data.append([
+            Paragraph(emp_safe, st_code),
             Paragraph(name_safe, st_name),
+            Paragraph(role_safe, role_styles[role_fg]),
             Paragraph(reg_safe, reg_styles[reg_fg]),
             Paragraph(time_safe, tm_styles[tm_fg]),
         ])
         if idx % 2 == 0:
-            style_cmds.append(("BACKGROUND", (0, idx), (0, idx), colors.HexColor(f"#{ZEBRA_BG}")))
-        style_cmds.append(("BACKGROUND", (1, idx), (1, idx), colors.HexColor(f"#{reg_bg}")))
-        style_cmds.append(("BACKGROUND", (2, idx), (2, idx), colors.HexColor(f"#{tm_bg}")))
+            style_cmds.append(("BACKGROUND", (0, idx), (1, idx), colors.HexColor(f"#{ZEBRA_BG}")))
+        style_cmds.append(("BACKGROUND", (2, idx), (2, idx), colors.HexColor(f"#{role_bg}")))
+        style_cmds.append(("BACKGROUND", (3, idx), (3, idx), colors.HexColor(f"#{reg_bg}")))
+        style_cmds.append(("BACKGROUND", (4, idx), (4, idx), colors.HexColor(f"#{tm_bg}")))
 
     if not rows:
         tbl_data.append([
+            Paragraph("-", st_code),
             Paragraph("No check-in records found for this date.", st_reg),
-            Paragraph("-", st_reg),
-            Paragraph("-", st_reg),
+            Paragraph("-", st_code),
+            Paragraph("-", st_code),
+            Paragraph("-", st_code),
         ])
 
     tbl_data.append([
         Paragraph("Total Employees Checked In", st_tot_l),
         Paragraph("", st_tot_c),
+        Paragraph("", st_tot_c),
+        Paragraph("", st_tot_c),
         Paragraph(str(data["total"]), st_tot_c),
     ])
     last_r = len(tbl_data) - 1
     style_cmds.extend([
-        ("SPAN", (0, last_r), (1, last_r)),
+        ("SPAN", (0, last_r), (3, last_r)),
         ("BACKGROUND", (0, last_r), (-1, last_r), colors.HexColor(f"#{SUMMARY_BG}")),
         ("LINEABOVE", (0, last_r), (-1, last_r), 0.9, colors.HexColor(f"#{NAVY}")),
         ("TOPPADDING", (0, last_r), (-1, last_r), 5),
         ("BOTTOMPADDING", (0, last_r), (-1, last_r), 5),
     ])
 
-    tbl = Table(tbl_data, colWidths=[usable_w * 0.54, usable_w * 0.24, usable_w * 0.22], repeatRows=1)
+    tbl = Table(
+        tbl_data,
+        colWidths=[
+            usable_w * 0.21,  # Emp No
+            usable_w * 0.36,  # Employee Name
+            usable_w * 0.14,  # Role
+            usable_w * 0.15,  # Region
+            usable_w * 0.14,  # Check-in Time
+        ],
+        repeatRows=1,
+    )
     tbl.setStyle(TableStyle(style_cmds))
     story.append(tbl)
 
