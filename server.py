@@ -78,8 +78,8 @@ JOB_META = [
 ]
 KARMIK_JOB = {
     "id": "karmik_checkins",
-    "title": "Karmik Daily Check-ins",
-    "desc": "Downloads check-in exports from all regions on Karmik and builds a colour-coded report with Emp No, Employee Name, Role, Region, Check-in Time, and total summary.",
+    "title": "Karmik Guntur Check-ins",
+    "desc": "Downloads Guntur check-in exports from Karmik and builds a colour-coded report showing Supervisors first, then Drivers, with totals.",
 }
 JOB_BY_ID = {j["id"]: j for j in JOB_META}
 JOB_BY_ID[KARMIK_JOB["id"]] = KARMIK_JOB
@@ -803,8 +803,8 @@ DASHBOARD_HTML = """<!doctype html>
 
     <div class="tab-pane" id="pane-karmik">
       <div class="karmik-hero">
-        <h2>Karmik Daily Check-in Report</h2>
-        <p>Automatically downloads check-in exports from all regions on Karmik Attendance and compiles a colour-coded daily report with <strong>Emp No</strong>, <strong>Employee Name</strong>, <strong>Role</strong> (Supervisor / Driver), <strong>Region</strong>, <strong>Check-in Time</strong>, and a summary of total employees checked in.</p>
+        <h2>Karmik Daily Check-in Report &mdash; Guntur Region</h2>
+        <p>Downloads <strong>Guntur</strong> check-in records from Karmik Attendance and compiles a colour-coded report with <strong>Supervisors listed first</strong>, then <strong>Drivers</strong> (Emp No, Employee Name, Role, Region, Check-in Time), plus total Supervisors &amp; Drivers summary.</p>
         <div class="karmik-actions">
           <button class="send" data-job="karmik_checkins" onclick="triggerJob('karmik_checkins', false)">Fetch &amp; Generate Report</button>
           <button class="gen" data-job="karmik_checkins" onclick="triggerJob('karmik_checkins', true)">Generate &amp; Send Email</button>
@@ -915,6 +915,12 @@ DASHBOARD_HTML = """<!doctype html>
       if (!k || k === '-') return 'background:#1e293b;color:#94a3b8;border:1px solid #475569;';
       return 'background:#78350f;color:#fcd34d;border:1px solid #fbbf2444;';
     }
+    function roleRank(role) {
+      const k = String(role || '').trim().toLowerCase();
+      if (k.includes('supervisor')) return 0;
+      if (k.includes('driver')) return 1;
+      return 2;
+    }
     function renderKarmikRows() {
       const q = (document.getElementById('k-filter').value || '').trim().toLowerCase();
       const filtered = q
@@ -930,15 +936,26 @@ DASHBOARD_HTML = """<!doctype html>
         tbody.innerHTML = '<tr><td colspan="5" class="empty">No matching employees.</td></tr>';
         return;
       }
-      tbody.innerHTML = filtered.map(r =>
-        `<tr>` +
-        `<td style="text-align:center;color:#cbd5e1;font-size:12px;font-family:monospace;">${esc(r.emp_no || '-')}</td>` +
-        `<td>${esc(r.name)}</td>` +
-        `<td style="text-align:center;"><span class="rpill" style="${roleBadgeStyle(r.role)}">${esc(r.role || '-')}</span></td>` +
-        `<td style="text-align:center;"><span class="rpill" style="${regBadgeStyle(r.region)}">${esc(r.region || '-')}</span></td>` +
-        `<td style="text-align:center;"><span class="tpill" style="${timeBadgeStyle(r.time)}">${esc(r.time)}</span></td>` +
-        `</tr>`
-      ).join('');
+      const groups = [
+        ['SUPERVISORS', '#2e1065', '#d8b4fe', filtered.filter(r => roleRank(r.role) === 0)],
+        ['DRIVERS', '#0c4a6e', '#7dd3fc', filtered.filter(r => roleRank(r.role) === 1)],
+        ['UNSPECIFIED / OTHER ROLE', '#1e293b', '#cbd5e1', filtered.filter(r => roleRank(r.role) === 2)],
+      ];
+      let html = '';
+      for (const [label, bg, fg, list] of groups) {
+        if (!list.length) continue;
+        html += `<tr><td colspan="5" style="background:${bg};color:${fg};font-weight:700;font-size:12px;letter-spacing:.04em;padding:7px 14px;">${label} (${list.length})</td></tr>`;
+        html += list.map(r =>
+          `<tr>` +
+          `<td style="text-align:center;color:#cbd5e1;font-size:12px;font-family:monospace;">${esc(r.emp_no || '-')}</td>` +
+          `<td>${esc(r.name)}</td>` +
+          `<td style="text-align:center;"><span class="rpill" style="${roleBadgeStyle(r.role)}">${esc(r.role || '-')}</span></td>` +
+          `<td style="text-align:center;"><span class="rpill" style="${regBadgeStyle(r.region)}">${esc(r.region || '-')}</span></td>` +
+          `<td style="text-align:center;"><span class="tpill" style="${timeBadgeStyle(r.time)}">${esc(r.time)}</span></td>` +
+          `</tr>`
+        ).join('');
+      }
+      tbody.innerHTML = html;
     }
     async function loadKarmikLatest() {
       try {

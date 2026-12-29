@@ -222,7 +222,7 @@ def _run_karmik_job(csv_override, stamp, out):
                 if fn.lower().endswith((".csv", ".xlsx", ".xls"))
             ]
         else:
-            files = [("Local", csv_override)]
+            files = [(karmik.TARGET_REGION, csv_override)]
         report_date_iso = now_ist().strftime("%Y-%m-%d")
         downloaded_dir = None
     else:
@@ -248,34 +248,31 @@ def _run_karmik_job(csv_override, stamp, out):
     reg_lines = [f"• {r['region']}: {r['count']}" for r in active_regions]
     reg_block = "\n".join(reg_lines) if reg_lines else "• No check-ins recorded"
     wa = (
-        f"*Karmik Daily Check-in Report*\n"
+        f"*Karmik Guntur Daily Check-in Report*\n"
         f"Date: {report_date_label} | Time: {stamp} IST\n\n"
-        f"Total Employees Checked In: {data['total']}\n"
-        f"Supervisors: {data['supervisors']} | Drivers: {data['drivers']}"
-        + (f" | Unspecified: {data['other_roles']}" if data['other_roles'] else "")
-        + f"\n"
-        f"Earliest: {data['earliest']} | Latest: {data['latest']}\n\n"
-        f"{reg_block}\n\n"
-        f"Excel & PDF reports attached (Emp No, Employee Name, Role, Region & Check-in Time)."
+        f"Total Checked In: {data['total']}\n"
+        f"Total Supervisors: {data['supervisors']}\n"
+        f"Total Drivers: {data['drivers']}\n"
+        + (f"Unspecified / Other: {data['other_roles']}\n" if data['other_roles'] else "")
+        + f"Earliest: {data['earliest']} | Latest: {data['latest']}\n\n"
+        f"Excel & PDF reports attached (Supervisors first, then Drivers)."
     )
-    reg_html = "".join(
-        f"<li>{html_lib.escape(r['region'])}: <b>{r['count']}</b></li>"
-        for r in active_regions
-    ) or "<li>No check-ins recorded</li>"
     body = (
-        f"<p><b>Karmik Daily Check-in Report</b></p>"
+        f"<p><b>Karmik Daily Check-in Report &mdash; {html_lib.escape(data.get('region_label', 'Guntur'))}</b></p>"
         f"<p>Date: {html_lib.escape(report_date_label)} (generated {stamp} IST)</p>"
-        f"<p style='font-size:15px;'>Total Employees Checked In: <b>{data['total']}</b></p>"
-        f"<p>Supervisors: <b>{data['supervisors']}</b> &middot; Drivers: <b>{data['drivers']}</b>"
-        + (f" &middot; Unspecified/Other: <b>{data['other_roles']}</b>" if data['other_roles'] else "")
-        + f"</p>"
-        f"<ul>{reg_html}</ul>"
-        f"<p>Earliest check-in: <b>{html_lib.escape(data['earliest'])}</b> &middot; "
-        f"Latest check-in: <b>{html_lib.escape(data['latest'])}</b></p>"
+        f"<ul>"
+        f"<li>Total Checked In: <b>{data['total']}</b></li>"
+        f"<li>Total Supervisors: <b>{data['supervisors']}</b></li>"
+        f"<li>Total Drivers: <b>{data['drivers']}</b></li>"
+        + (f"<li>Unspecified / Other Role: <b>{data['other_roles']}</b></li>" if data['other_roles'] else "")
+        + f"<li>Earliest check-in: <b>{html_lib.escape(data['earliest'])}</b> &middot; "
+        f"Latest check-in: <b>{html_lib.escape(data['latest'])}</b></li>"
+        f"</ul>"
         f"{_whatsapp_block(wa)}"
-        f"<p>Attached Excel and PDF contain <b>Emp No</b>, <b>Employee Name</b>, <b>Role</b>, <b>Region</b>, <b>Check-in Time</b>, and the summary.</p>"
+        f"<p>Attached Excel and PDF show <b>Supervisors first, then Drivers</b> (Emp No, Employee Name, Role, Region, Check-in Time).</p>"
     )
     karmik_summary = {
+        "region_label": data.get("region_label", "Guntur"),
         "date_iso": report_date_iso,
         "date_label": report_date_label,
         "total": data["total"],
@@ -288,7 +285,7 @@ def _run_karmik_job(csv_override, stamp, out):
         "rows": data["rows"],
     }
     return (
-        f"Karmik Check-in Report - {report_date_label} ({data['total']} Checked In)",
+        f"Karmik Guntur Check-in Report - {report_date_label} ({data['supervisors']} Sup, {data['drivers']} Drv, {data['total']} Total)",
         body,
         attachments,
         downloaded_dir,

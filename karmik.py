@@ -31,6 +31,49 @@ from pdf_report import _NumberedCanvas
 
 IST = ZoneInfo("Asia/Kolkata")
 KARMIK_URL = os.environ.get("KARMIK_URL") or "https://karmik.iverifi.io/attendance"
+TARGET_REGION = (os.environ.get("KARMIK_REGION") or "Guntur").strip()
+
+# Guntur employees whose Karmik Position is blank ("-") but who are Supervisors.
+# Match Shaik Yunus STRICTLY by Emp No (GTR_0001) so GTR_0021 (Driver) is never promoted.
+GUNTUR_SUPERVISOR_CODES = {
+    "gtr_0001",              # SHAIK YUNUS (NOT GTR_0021!)
+    "gh_sac_gntr_####0156",  # SURESH SATTINAPALLI
+    "gtr_0048",              # SHAIK IMRAN M
+    "gtr_0034",              # NALLAPATI TIRUPATI NAIDU
+    "gtr_0040",              # SHAIK SADIQ
+}
+GUNTUR_SUPERVISOR_NAMES = {
+    "suresh sattinapalli",
+    "shaik imran m",
+    "nallapati tirupati naidu",
+    "nallapati tirupathi naidu",
+    "shaik sadiq",
+    "shaiq sadiq",
+}
+
+
+def _apply_role_override(region_name, emp_code, emp_name, role_label):
+    """Promote known blank-role Guntur supervisors to 'Supervisor'."""
+    if str(region_name or "").strip().lower() != "guntur":
+        return role_label
+    if role_label != "-":
+        return role_label
+    code_norm = str(emp_code or "").strip().lower()
+    name_norm = re.sub(r"\s+", " ", str(emp_name or "").strip().lower())
+    if code_norm in GUNTUR_SUPERVISOR_CODES:
+        return "Supervisor"
+    if name_norm in GUNTUR_SUPERVISOR_NAMES:
+        return "Supervisor"
+    return role_label
+
+
+def _role_sort_rank(role_label):
+    key = str(role_label or "").strip().lower()
+    if "supervisor" in key:
+        return 0
+    if "driver" in key:
+        return 1
+    return 2
 
 # Styling matching existing Fleet Reports workbooks & PDFs
 NAVY = "1F3A5F"
@@ -279,6 +322,16 @@ async def download_all_checkins(out_dir=None):
             if not regions:
                 raise RuntimeError("No regions found in Karmik Export Check-ins dropdown.")
 
+            target_reg = (os.environ.get("KARMIK_REGION") or TARGET_REGION).strip()
+            if target_reg:
+                matched = [o for o in regions if o["t"].strip().lower() == target_reg.lower()]
+                if not matched:
+                    avail = ", ".join(o["t"] for o in regions)
+                    raise RuntimeError(
+                        f"Region '{target_reg}' not found in Karmik dropdown. Available: {avail}"
+                    )
+                regions = matched
+
             for idx, reg in enumerate(regions):
                 # Re-open modal if the previous download closed it
                 if await region_select.count() == 0 or not await region_select.is_visible():
@@ -320,17 +373,23 @@ def _read_table(path):
     return pd.read_csv(path, dtype=str, encoding="utf-8-sig")
 
 
-def load_checkins(files):
+def load_checkins(files, only_region=None):
     """Combine downloaded region exports into clean check-in records.
 
-    `files` is a list of (region_name, file_path) tuples.
-    Returns a dict with keys: total, drivers, supervisors, other_roles, regions, earliest, latest, rows.
+    Defaults to Guntur region only (via `TARGET_REGION`), applies the Guntur
+    supervisor role override for blank-role entries, and sorts:
+      1. Supervisors (by check-in time, then name)
+      2. Drivers (by check-in time, then name)
+      3. Other / unspecified roles (by check-in time, then name)
     """
+    filter_region = (TARGET_REGION if only_region is None else only_region).strip().lower()
     seen_keys = set()
     records = []
     region_counts = []
 
     for region_name, path in files:
+        if filter_region and region_name.strip().lower() != filter_region:
+            continue
         if not path or not os.path.exists(path):
             continue
         raw = _read_table(path)
@@ -362,6 +421,7 @@ def load_checkins(files):
             emp_no = emp_code or "-"
 
             role_label = _fmt_role(row_map.get(role_col) if role_col else "")
+            role_label = _apply_role_override(region_name, emp_code, emp_name, role_label)
 
             # Deduplicate exact duplicate exports while preserving distinct employees with the same name
             dedup_key = (region_name.lower(), emp_code.lower(), emp_name.lower(), check_in)
@@ -380,8 +440,9 @@ def load_checkins(files):
 
         region_counts.append({"region": region_name, "count": reg_count})
 
-    records.sort(key=lambda r: (_time_sort_key(r["time"]), r["name"].lower()))
-    times_sorted = [r["time"] for r in records if r["time"]]
+    # Supervisors first, then Drivers, then unspecified/other — each sorted by Check-in Time then Name
+    records.sort(key=lambda r: (_role_sort_rank(r["role"]), _time_sort_key(r["time"]), r["name"].lower()))
+    times_sorted = sorted((r["time"] for r in records if r["time"]), key=_time_sort_key)
     earliest = times_sorted[0] if times_sorted else "-"
     latest = times_sorted[-1] if times_sorted else "-"
 
@@ -390,6 +451,7 @@ def load_checkins(files):
     other_roles = len(records) - drivers - supervisors
 
     return {
+        "region_label": TARGET_REGION if filter_region else "All Regions",
         "total": len(records),
         "drivers": drivers,
         "supervisors": supervisors,
@@ -416,9 +478,10 @@ def build_karmik_excel(data, report_date_label, stamp, out_path):
     ws.views.sheetView[0].showGridLines = True
 
     # Title banner (Row 1)
+    region_title = data.get("region_label") or TARGET_REGION
     ws.merge_cells("A1:E1")
     t = ws["A1"]
-    t.value = "Karmik Daily Check-in Report"
+    t.value = f"Karmik Daily Check-in Report — {region_title}"
     t.font = Font(name="Arial", size=14, bold=True, color="FFFFFF")
     t.fill = PatternFill("solid", start_color=NAVY, end_color=NAVY)
     t.alignment = Alignment(horizontal="left", vertical="center", indent=1)
@@ -525,61 +588,90 @@ def build_karmik_excel(data, report_date_label, stamp, out_path):
     zebra_fill = PatternFill("solid", start_color=ZEBRA_BG, end_color=ZEBRA_BG)
     white_fill = PatternFill("solid", start_color="FFFFFF", end_color="FFFFFF")
 
+    # Data rows grouped into sections: Supervisors -> Drivers -> Unspecified / Other
     start_row = hdr_row + 1
     rows = data.get("rows") or []
-    for i, rec in enumerate(rows):
-        r = start_row + i
-        row_fill = zebra_fill if i % 2 == 1 else white_fill
-        role_name = rec.get("role", "-")
-        reg_name = rec.get("region", "-")
-        role_bg, role_fg = _role_colors(role_name)
-        reg_bg, reg_fg = _region_colors(reg_name)
-        tm_bg, tm_fg = _time_colors(rec["time"])
+    groups = [
+        ("SUPERVISORS", "EDE9FE", "5B21B6", [rec for rec in rows if _role_sort_rank(rec.get("role")) == 0]),
+        ("DRIVERS", "E0F2FE", "0369A1", [rec for rec in rows if _role_sort_rank(rec.get("role")) == 1]),
+        ("UNSPECIFIED / OTHER ROLE", "F1F5F9", "475569", [rec for rec in rows if _role_sort_rank(rec.get("role")) == 2]),
+    ]
 
-        c1 = ws.cell(r, 1, rec.get("emp_no", "-"))
-        c2 = ws.cell(r, 2, rec["name"])
-        c3 = ws.cell(r, 3, role_name)
-        c4 = ws.cell(r, 4, reg_name)
-        c5 = ws.cell(r, 5, rec["time"])
+    cur_r = start_row
+    for sec_title, sec_bg, sec_fg, sec_rows in groups:
+        if not sec_rows:
+            continue
+        # Section banner row (merged A:E — col E stays None so COUNTA(E...) counts only employees!)
+        ws.merge_cells(start_row=cur_r, start_column=1, end_row=cur_r, end_column=5)
+        sc = ws.cell(cur_r, 1, f"{sec_title}  ({len(sec_rows)})")
+        sc.font = Font(name="Arial", size=9.8, bold=True, color=sec_fg)
+        sc.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+        for col_i in range(1, 6):
+            cell = ws.cell(cur_r, col_i)
+            cell.fill = PatternFill("solid", start_color=sec_bg, end_color=sec_bg)
+            cell.border = BORDER
+        ws.row_dimensions[cur_r].height = 20
+        cur_r += 1
 
-        c1.font = code_font
-        c1.fill = row_fill
-        c1.border = BORDER
-        c1.alignment = Alignment(horizontal="center", vertical="center")
+        for i, rec in enumerate(sec_rows):
+            row_fill = zebra_fill if i % 2 == 1 else white_fill
+            role_name = rec.get("role", "-")
+            reg_name = rec.get("region", "-")
+            role_bg, role_fg = _role_colors(role_name)
+            reg_bg, reg_fg = _region_colors(reg_name)
+            tm_bg, tm_fg = _time_colors(rec["time"])
 
-        c2.font = body_font
-        c2.fill = row_fill
-        c2.border = BORDER
-        c2.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+            c1 = ws.cell(cur_r, 1, rec.get("emp_no", "-"))
+            c2 = ws.cell(cur_r, 2, rec["name"])
+            c3 = ws.cell(cur_r, 3, role_name)
+            c4 = ws.cell(cur_r, 4, reg_name)
+            c5 = ws.cell(cur_r, 5, rec["time"])
 
-        c3.font = Font(name="Arial", size=9.2, bold=True, color=role_fg)
-        c3.fill = PatternFill("solid", start_color=role_bg, end_color=role_bg)
-        c3.border = BORDER
-        c3.alignment = Alignment(horizontal="center", vertical="center")
+            c1.font = code_font
+            c1.fill = row_fill
+            c1.border = BORDER
+            c1.alignment = Alignment(horizontal="center", vertical="center")
 
-        c4.font = Font(name="Arial", size=9.5, bold=True, color=reg_fg)
-        c4.fill = PatternFill("solid", start_color=reg_bg, end_color=reg_bg)
-        c4.border = BORDER
-        c4.alignment = Alignment(horizontal="center", vertical="center")
+            c2.font = body_font
+            c2.fill = row_fill
+            c2.border = BORDER
+            c2.alignment = Alignment(horizontal="left", vertical="center", indent=1)
 
-        c5.font = Font(name="Arial", size=9.5, bold=True, color=tm_fg)
-        c5.fill = PatternFill("solid", start_color=tm_bg, end_color=tm_bg)
-        c5.border = BORDER
-        c5.alignment = Alignment(horizontal="center", vertical="center")
+            c3.font = Font(name="Arial", size=9.2, bold=True, color=role_fg)
+            c3.fill = PatternFill("solid", start_color=role_bg, end_color=role_bg)
+            c3.border = BORDER
+            c3.alignment = Alignment(horizontal="center", vertical="center")
 
-        ws.row_dimensions[r].height = 19
+            c4.font = Font(name="Arial", size=9.5, bold=True, color=reg_fg)
+            c4.fill = PatternFill("solid", start_color=reg_bg, end_color=reg_bg)
+            c4.border = BORDER
+            c4.alignment = Alignment(horizontal="center", vertical="center")
+
+            c5.font = Font(name="Arial", size=9.5, bold=True, color=tm_fg)
+            c5.fill = PatternFill("solid", start_color=tm_bg, end_color=tm_bg)
+            c5.border = BORDER
+            c5.alignment = Alignment(horizontal="center", vertical="center")
+
+            ws.row_dimensions[cur_r].height = 19
+            cur_r += 1
 
     # Total summary row at bottom
-    end_data_row = start_row + len(rows) - 1
-    tot_row = start_row + len(rows)
+    end_data_row = max(start_row, cur_r - 1)
+    tot_row = cur_r
     tot_fill = PatternFill("solid", start_color=SUMMARY_BG, end_color=SUMMARY_BG)
     tot_font = Font(name="Arial", size=10, bold=True, color=NAVY)
     ws.merge_cells(start_row=tot_row, start_column=1, end_row=tot_row, end_column=4)
-    c_lbl = ws.cell(tot_row, 1, "Total Employees Checked In")
+    c_lbl = ws.cell(
+        tot_row,
+        1,
+        f"Total Checked In  (Supervisors: {int(data.get('supervisors', 0))}  |  Drivers: {int(data.get('drivers', 0))}"
+        + (f"  |  Unspecified: {int(data.get('other_roles', 0))}" if data.get("other_roles") else "")
+        + ")",
+    )
     c_val = ws.cell(
         tot_row,
         5,
-        f"=COUNTA(B{start_row}:B{end_data_row})" if rows else 0,
+        f"=COUNTA(E{start_row}:E{end_data_row})" if rows else 0,
     )
     for col_i in range(1, 6):
         c = ws.cell(tot_row, col_i)
@@ -678,9 +770,10 @@ def build_karmik_pdf(data, report_date_label, stamp, out_path):
     story = []
 
     # Hero banner
+    region_title = data.get("region_label") or TARGET_REGION
     hero = Table(
         [
-            [Paragraph("Karmik Daily Check-in Report", st_title)],
+            [Paragraph(f"Karmik Daily Check-in Report — {region_title}", st_title)],
             [Paragraph(f"Date: {report_date_label}   |   Generated: {stamp} IST", st_sub)],
         ],
         colWidths=[usable_w],
@@ -826,47 +919,77 @@ def build_karmik_pdf(data, report_date_label, stamp, out_path):
     reg_styles = {}
     tm_styles = {}
     rows = data.get("rows") or []
-    for idx, rec in enumerate(rows, start=1):
-        emp_safe = str(rec.get("emp_no", "-")).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-        name_safe = str(rec["name"]).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-        role_raw = str(rec.get("role", "-"))
-        role_safe = role_raw.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-        reg_raw = str(rec.get("region", "-"))
-        reg_safe = reg_raw.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-        time_safe = str(rec["time"]).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    groups = [
+        ("SUPERVISORS", "EDE9FE", "5B21B6", [rec for rec in rows if _role_sort_rank(rec.get("role")) == 0]),
+        ("DRIVERS", "E0F2FE", "0369A1", [rec for rec in rows if _role_sort_rank(rec.get("role")) == 1]),
+        ("UNSPECIFIED / OTHER ROLE", "F1F5F9", "475569", [rec for rec in rows if _role_sort_rank(rec.get("role")) == 2]),
+    ]
 
-        role_bg, role_fg = _role_colors(role_raw)
-        reg_bg, reg_fg = _region_colors(reg_raw)
-        tm_bg, tm_fg = _time_colors(rec["time"])
-
-        if role_fg not in role_styles:
-            role_styles[role_fg] = ParagraphStyle(
-                f"KRole_{role_fg}", fontName="Helvetica-Bold", fontSize=7.8, leading=9.8,
-                textColor=colors.HexColor(f"#{role_fg}"), alignment=1,
-            )
-        if reg_fg not in reg_styles:
-            reg_styles[reg_fg] = ParagraphStyle(
-                f"KReg_{reg_fg}", fontName="Helvetica-Bold", fontSize=8, leading=10,
-                textColor=colors.HexColor(f"#{reg_fg}"), alignment=1,
-            )
-        if tm_fg not in tm_styles:
-            tm_styles[tm_fg] = ParagraphStyle(
-                f"KTm_{tm_fg}", fontName="Helvetica-Bold", fontSize=8.2, leading=10.2,
-                textColor=colors.HexColor(f"#{tm_fg}"), alignment=1,
-            )
-
+    cur_idx = 1
+    for sec_title, sec_bg, sec_fg, sec_rows in groups:
+        if not sec_rows:
+            continue
+        st_sec = ParagraphStyle(
+            f"KSec_{sec_fg}", fontName="Helvetica-Bold", fontSize=8.5, leading=10.5,
+            textColor=colors.HexColor(f"#{sec_fg}"), alignment=0,
+        )
         tbl_data.append([
-            Paragraph(emp_safe, st_code),
-            Paragraph(name_safe, st_name),
-            Paragraph(role_safe, role_styles[role_fg]),
-            Paragraph(reg_safe, reg_styles[reg_fg]),
-            Paragraph(time_safe, tm_styles[tm_fg]),
+            Paragraph(f"{sec_title}  ({len(sec_rows)})", st_sec),
+            Paragraph("", st_sec),
+            Paragraph("", st_sec),
+            Paragraph("", st_sec),
+            Paragraph("", st_sec),
         ])
-        if idx % 2 == 0:
-            style_cmds.append(("BACKGROUND", (0, idx), (1, idx), colors.HexColor(f"#{ZEBRA_BG}")))
-        style_cmds.append(("BACKGROUND", (2, idx), (2, idx), colors.HexColor(f"#{role_bg}")))
-        style_cmds.append(("BACKGROUND", (3, idx), (3, idx), colors.HexColor(f"#{reg_bg}")))
-        style_cmds.append(("BACKGROUND", (4, idx), (4, idx), colors.HexColor(f"#{tm_bg}")))
+        style_cmds.extend([
+            ("SPAN", (0, cur_idx), (4, cur_idx)),
+            ("BACKGROUND", (0, cur_idx), (4, cur_idx), colors.HexColor(f"#{sec_bg}")),
+            ("TOPPADDING", (0, cur_idx), (4, cur_idx), 4.2),
+            ("BOTTOMPADDING", (0, cur_idx), (4, cur_idx), 4.2),
+        ])
+        cur_idx += 1
+
+        for local_i, rec in enumerate(sec_rows):
+            emp_safe = str(rec.get("emp_no", "-")).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            name_safe = str(rec["name"]).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            role_raw = str(rec.get("role", "-"))
+            role_safe = role_raw.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            reg_raw = str(rec.get("region", "-"))
+            reg_safe = reg_raw.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            time_safe = str(rec["time"]).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+            role_bg, role_fg = _role_colors(role_raw)
+            reg_bg, reg_fg = _region_colors(reg_raw)
+            tm_bg, tm_fg = _time_colors(rec["time"])
+
+            if role_fg not in role_styles:
+                role_styles[role_fg] = ParagraphStyle(
+                    f"KRole_{role_fg}", fontName="Helvetica-Bold", fontSize=7.8, leading=9.8,
+                    textColor=colors.HexColor(f"#{role_fg}"), alignment=1,
+                )
+            if reg_fg not in reg_styles:
+                reg_styles[reg_fg] = ParagraphStyle(
+                    f"KReg_{reg_fg}", fontName="Helvetica-Bold", fontSize=8, leading=10,
+                    textColor=colors.HexColor(f"#{reg_fg}"), alignment=1,
+                )
+            if tm_fg not in tm_styles:
+                tm_styles[tm_fg] = ParagraphStyle(
+                    f"KTm_{tm_fg}", fontName="Helvetica-Bold", fontSize=8.2, leading=10.2,
+                    textColor=colors.HexColor(f"#{tm_fg}"), alignment=1,
+                )
+
+            tbl_data.append([
+                Paragraph(emp_safe, st_code),
+                Paragraph(name_safe, st_name),
+                Paragraph(role_safe, role_styles[role_fg]),
+                Paragraph(reg_safe, reg_styles[reg_fg]),
+                Paragraph(time_safe, tm_styles[tm_fg]),
+            ])
+            if local_i % 2 == 1:
+                style_cmds.append(("BACKGROUND", (0, cur_idx), (1, cur_idx), colors.HexColor(f"#{ZEBRA_BG}")))
+            style_cmds.append(("BACKGROUND", (2, cur_idx), (2, cur_idx), colors.HexColor(f"#{role_bg}")))
+            style_cmds.append(("BACKGROUND", (3, cur_idx), (3, cur_idx), colors.HexColor(f"#{reg_bg}")))
+            style_cmds.append(("BACKGROUND", (4, cur_idx), (4, cur_idx), colors.HexColor(f"#{tm_bg}")))
+            cur_idx += 1
 
     if not rows:
         tbl_data.append([
@@ -877,8 +1000,14 @@ def build_karmik_pdf(data, report_date_label, stamp, out_path):
             Paragraph("-", st_code),
         ])
 
+    tot_txt = (
+        f"Total Checked In  (Supervisors: {int(data.get('supervisors', 0))}  |  "
+        f"Drivers: {int(data.get('drivers', 0))}"
+        + (f"  |  Unspecified: {int(data.get('other_roles', 0))}" if data.get("other_roles") else "")
+        + ")"
+    )
     tbl_data.append([
-        Paragraph("Total Employees Checked In", st_tot_l),
+        Paragraph(tot_txt, st_tot_l),
         Paragraph("", st_tot_c),
         Paragraph("", st_tot_c),
         Paragraph("", st_tot_c),
