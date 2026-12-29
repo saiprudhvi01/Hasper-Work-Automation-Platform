@@ -79,7 +79,7 @@ JOB_META = [
 KARMIK_JOB = {
     "id": "karmik_checkins",
     "title": "Karmik Daily Check-ins",
-    "desc": "Downloads check-in exports from all regions on Karmik and builds a clean report with only Employee Name, Check-in Time, and total summary.",
+    "desc": "Downloads check-in exports from all regions on Karmik and builds a colour-coded report with Employee Name, Region, Check-in Time, and total summary.",
 }
 JOB_BY_ID = {j["id"]: j for j in JOB_META}
 JOB_BY_ID[KARMIK_JOB["id"]] = KARMIK_JOB
@@ -663,14 +663,25 @@ DASHBOARD_HTML = """<!doctype html>
     .kpi-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(165px,1fr)); gap:12px; margin-bottom:14px; }
     .kpi-card { background:#1e293b; border:1px solid #334155; border-radius:10px; padding:14px 16px; }
     .kpi-card.primary { background:#052e16; border-color:#16a34a; }
+    .kpi-card.blue { background:#172554; border-color:#3b82f6; }
+    .kpi-card.teal { background:#042f2e; border-color:#14b8a6; }
+    .kpi-card.amber { background:#451a03; border-color:#f59e0b; }
     .kpi-lbl { font-size:11px; color:#94a3b8; text-transform:uppercase; font-weight:700; letter-spacing:.04em; }
     .kpi-card.primary .kpi-lbl { color:#86efac; }
+    .kpi-card.blue .kpi-lbl { color:#93c5fd; }
+    .kpi-card.teal .kpi-lbl { color:#5eead4; }
+    .kpi-card.amber .kpi-lbl { color:#fcd34d; }
     .kpi-val { font-size:24px; font-weight:800; color:#f8fafc; margin-top:4px; }
     .kpi-card.primary .kpi-val { color:#4ade80; }
+    .kpi-card.blue .kpi-val { color:#60a5fa; }
+    .kpi-card.teal .kpi-val { color:#2dd4bf; }
+    .kpi-card.amber .kpi-val { color:#fbbf24; }
     .kpi-val.sm { font-size:18px; }
     .reg-chips { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:16px; }
     .chip { background:#1e293b; border:1px solid #334155; border-radius:999px; padding:5px 12px; font-size:12px; color:#cbd5e1; }
-    .chip strong { color:#f8fafc; }
+    .chip strong { color:inherit; }
+    .rpill { display:inline-block; padding:3px 10px; border-radius:999px; font-size:11.5px; font-weight:700; }
+    .tpill { display:inline-block; padding:3px 10px; border-radius:6px; font-size:12px; font-weight:700; }
     .karmik-search { padding:8px 12px; border-radius:8px; border:1px solid #475569; background:#0f172a; color:#f8fafc; font-size:13px; min-width:220px; }
     .tbl-scroll { max-height:460px; overflow-y:auto; }
     .tbl-scroll thead th { position:sticky; top:0; background:#0f172a; z-index:1; }
@@ -787,7 +798,7 @@ DASHBOARD_HTML = """<!doctype html>
     <div class="tab-pane" id="pane-karmik">
       <div class="karmik-hero">
         <h2>Karmik Daily Check-in Report</h2>
-        <p>Automatically downloads check-in exports from all regions on Karmik Attendance and compiles a clean daily report with only <strong>Employee Name</strong>, <strong>Check-in Time</strong>, and a summary of total employees checked in.</p>
+        <p>Automatically downloads check-in exports from all regions on Karmik Attendance and compiles a colour-coded daily report with <strong>Employee Name</strong>, <strong>Region</strong>, <strong>Check-in Time</strong>, and a summary of total employees checked in.</p>
         <div class="karmik-actions">
           <button class="send" data-job="karmik_checkins" onclick="triggerJob('karmik_checkins', false)">Fetch &amp; Generate Report</button>
           <button class="gen" data-job="karmik_checkins" onclick="triggerJob('karmik_checkins', true)">Generate &amp; Send Email</button>
@@ -805,15 +816,15 @@ DASHBOARD_HTML = """<!doctype html>
             <div class="kpi-lbl">Total Employees Checked In</div>
             <div class="kpi-val" id="k-total">0</div>
           </div>
-          <div class="kpi-card">
+          <div class="kpi-card blue">
             <div class="kpi-lbl">Report Date</div>
             <div class="kpi-val sm" id="k-date">-</div>
           </div>
-          <div class="kpi-card">
+          <div class="kpi-card teal">
             <div class="kpi-lbl">Earliest Check-in</div>
             <div class="kpi-val sm" id="k-earliest">-</div>
           </div>
-          <div class="kpi-card">
+          <div class="kpi-card amber">
             <div class="kpi-lbl">Latest Check-in</div>
             <div class="kpi-val sm" id="k-latest">-</div>
           </div>
@@ -824,14 +835,15 @@ DASHBOARD_HTML = """<!doctype html>
         <div class="panel" style="margin-bottom:24px;">
           <div class="panel-head" style="flex-wrap:wrap; gap:10px;">
             <h3>Checked-in Employees</h3>
-            <input class="karmik-search" id="k-filter" type="text" placeholder="Filter by employee name..." oninput="renderKarmikRows()" />
+            <input class="karmik-search" id="k-filter" type="text" placeholder="Filter by employee or region..." oninput="renderKarmikRows()" />
           </div>
           <div class="tbl-scroll">
             <table>
               <thead>
                 <tr>
                   <th>Employee Name</th>
-                  <th style="width:160px; text-align:center;">Check-in Time</th>
+                  <th style="width:170px; text-align:center;">Region</th>
+                  <th style="width:150px; text-align:center;">Check-in Time</th>
                 </tr>
               </thead>
               <tbody id="k-tbody"></tbody>
@@ -862,16 +874,47 @@ DASHBOARD_HTML = """<!doctype html>
       document.getElementById('pane-fleet').classList.toggle('active', name === 'fleet');
       document.getElementById('pane-karmik').classList.toggle('active', name === 'karmik');
     }
+    const REG_COLORS = {
+      guntur: ['#1e3a8a', '#93c5fd'],
+      hidupur: ['#78350f', '#fcd34d'],
+      hindupur: ['#78350f', '#fcd34d'],
+      gudiwada: ['#064e3b', '#6ee7b7'],
+      vijayawada: ['#4c1d95', '#c4b5fd'],
+      office: ['#134e4a', '#5eead4'],
+      delated: ['#881337', '#fda4af'],
+    };
+    function regBadgeStyle(name) {
+      const k = String(name || '').trim().toLowerCase();
+      const [bg, fg] = REG_COLORS[k] || ['#1e293b', '#cbd5e1'];
+      return `background:${bg};color:${fg};border:1px solid ${fg}44;`;
+    }
+    function timeBadgeStyle(t) {
+      const m = String(t || '').trim().match(/^(\d{1,2}):(\d{2})/);
+      if (!m) return 'background:#1e293b;color:#e2e8f0;';
+      const mins = parseInt(m[1], 10) * 60 + parseInt(m[2], 10);
+      if (mins < 390) return 'background:#064e3b;color:#6ee7b7;';
+      if (mins < 540) return 'background:#0c4a6e;color:#7dd3fc;';
+      return 'background:#881337;color:#fda4af;';
+    }
     function renderKarmikRows() {
       const q = (document.getElementById('k-filter').value || '').trim().toLowerCase();
-      const filtered = q ? karmikRows.filter(r => String(r.name || '').toLowerCase().includes(q)) : karmikRows;
+      const filtered = q
+        ? karmikRows.filter(r =>
+            String(r.name || '').toLowerCase().includes(q) ||
+            String(r.region || '').toLowerCase().includes(q)
+          )
+        : karmikRows;
       const tbody = document.getElementById('k-tbody');
       if (!filtered.length) {
-        tbody.innerHTML = '<tr><td colspan="2" class="empty">No matching employees.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="3" class="empty">No matching employees.</td></tr>';
         return;
       }
       tbody.innerHTML = filtered.map(r =>
-        `<tr><td>${esc(r.name)}</td><td style="text-align:center;">${esc(r.time)}</td></tr>`
+        `<tr>` +
+        `<td>${esc(r.name)}</td>` +
+        `<td style="text-align:center;"><span class="rpill" style="${regBadgeStyle(r.region)}">${esc(r.region || '-')}</span></td>` +
+        `<td style="text-align:center;"><span class="tpill" style="${timeBadgeStyle(r.time)}">${esc(r.time)}</span></td>` +
+        `</tr>`
       ).join('');
     }
     async function loadKarmikLatest() {
@@ -887,7 +930,7 @@ DASHBOARD_HTML = """<!doctype html>
         document.getElementById('k-latest').textContent = data.latest || '-';
         const regs = (data.regions || []).filter(r => r.count > 0);
         document.getElementById('k-regions').innerHTML = regs.length
-          ? regs.map(r => `<span class="chip">${esc(r.region)}: <strong>${esc(r.count)}</strong></span>`).join('')
+          ? regs.map(r => `<span class="chip" style="${regBadgeStyle(r.region)}">${esc(r.region)}: <strong>${esc(r.count)}</strong></span>`).join('')
           : '<span class="chip">No check-ins recorded</span>';
         karmikRows = data.rows || [];
         renderKarmikRows();

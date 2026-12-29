@@ -253,7 +253,7 @@ def _run_karmik_job(csv_override, stamp, out):
         f"Total Employees Checked In: {data['total']}\n"
         f"Earliest: {data['earliest']} | Latest: {data['latest']}\n\n"
         f"{reg_block}\n\n"
-        f"Excel & PDF reports attached (Employee Name & Check-in Time)."
+        f"Excel & PDF reports attached (Employee Name, Region & Check-in Time)."
     )
     reg_html = "".join(
         f"<li>{html_lib.escape(r['region'])}: <b>{r['count']}</b></li>"
@@ -267,7 +267,7 @@ def _run_karmik_job(csv_override, stamp, out):
         f"<p>Earliest check-in: <b>{html_lib.escape(data['earliest'])}</b> &middot; "
         f"Latest check-in: <b>{html_lib.escape(data['latest'])}</b></p>"
         f"{_whatsapp_block(wa)}"
-        f"<p>Attached Excel and PDF contain only <b>Employee Name</b>, <b>Check-in Time</b>, and the summary.</p>"
+        f"<p>Attached Excel and PDF contain <b>Employee Name</b>, <b>Region</b>, <b>Check-in Time</b>, and the summary.</p>"
     )
     karmik_summary = {
         "date_iso": report_date_iso,
