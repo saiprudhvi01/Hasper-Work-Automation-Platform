@@ -14,6 +14,7 @@ import datetime as dt
 import os
 import re
 import tempfile
+import urllib.parse
 from zoneinfo import ZoneInfo
 
 import openpyxl
@@ -52,6 +53,29 @@ def _safe_filename(name):
 def _extract_date_from_filename(filename):
     m = re.search(r"(\d{4}-\d{2}-\d{2})", str(filename or ""))
     return m.group(1) if m else None
+
+
+async def _describe_page(page):
+    """Collect current URL, headings, and visible button/link text for debugging."""
+    try:
+        info = await page.evaluate("""() => {
+            const clean = s => (s || '').replace(/\\s+/g, ' ').trim();
+            const headings = [...document.querySelectorAll('h1,h2,h3,h4')]
+                .filter(el => el.offsetParent !== null)
+                .map(el => clean(el.innerText))
+                .filter(Boolean).slice(0, 10);
+            const controls = [...document.querySelectorAll('button, a, [role="button"]')]
+                .filter(el => el.offsetParent !== null)
+                .map(el => {
+                    const label = clean(el.innerText) || clean(el.getAttribute('aria-label'));
+                    return label ? `${el.tagName.toLowerCase()}:${label.slice(0, 45)}` : null;
+                })
+                .filter(Boolean).slice(0, 30);
+            return { url: location.href, headings, controls };
+        }""")
+        return f"URL: {info['url']} | Headings: {info['headings']} | Controls: {info['controls']}"
+    except Exception as exc:
+        return f"URL: {page.url} (could not inspect page: {exc})"
 
 
 def _col_opt(df_cols, *names):
@@ -108,7 +132,10 @@ async def download_all_checkins(out_dir=None):
             page = await ctx.new_page()
             page.set_default_timeout(45_000)
 
-            await page.goto(karmik_url, wait_until="networkidle")
+            await page.goto(karmik_url, wait_until="domcontentloaded")
+            await page.wait_for_load_state("networkidle")
+            await page.wait_for_timeout(800)
+
             # Fill login form if redirected to /login (or email/password inputs visible)
             email_loc = page.locator(
                 '#email, input[type="email"], input[name*="email" i]'
@@ -120,29 +147,66 @@ async def download_all_checkins(out_dir=None):
                 await page.locator(
                     'button[type="submit"], button:has-text("Sign in"), button:has-text("Log in")'
                 ).first.click()
+                # Explicitly wait for the SPA login redirect to leave /login (Render can be slow)
+                try:
+                    await page.wait_for_url(
+                        lambda u: "/login" not in u.lower(), timeout=30_000
+                    )
+                except Exception:
+                    diag = await _describe_page(page)
+                    raise RuntimeError(
+                        f"Karmik login did not redirect away from /login. "
+                        f"Verify KARMIK_USER and KARMIK_PASSWORD. ({diag})"
+                    )
                 await page.wait_for_load_state("networkidle")
                 await page.wait_for_timeout(1500)
 
             # Verify login succeeded
             if "/login" in page.url.lower():
+                diag = await _describe_page(page)
                 raise RuntimeError(
-                    "Karmik login failed. Verify KARMIK_USER and KARMIK_PASSWORD."
+                    f"Karmik login failed. Verify KARMIK_USER and KARMIK_PASSWORD. ({diag})"
                 )
 
-            # Navigate via left sidebar -> Attendance column
+            # Derive exact /attendance URL in case KARMIK_URL points to root or /login
+            parsed = urllib.parse.urlsplit(karmik_url)
+            attendance_url = f"{parsed.scheme}://{parsed.netloc}/attendance"
+
+            # Navigate via left sidebar -> Attendance column (fallback to direct URL)
             att_nav = page.locator(
                 'a[href="/attendance"], aside a:has-text("Attendance"), nav a:has-text("Attendance")'
             ).first
-            if await att_nav.count() > 0 and await att_nav.is_visible():
-                await att_nav.click()
+            if "/attendance" not in page.url.lower():
+                try:
+                    await att_nav.wait_for(state="visible", timeout=15_000)
+                    await att_nav.click()
+                    await page.wait_for_url(
+                        lambda u: "/attendance" in u.lower(), timeout=15_000
+                    )
+                except Exception:
+                    await page.goto(attendance_url, wait_until="domcontentloaded")
                 await page.wait_for_load_state("networkidle")
-                await page.wait_for_timeout(1200)
-            elif "/attendance" not in page.url.lower():
-                await page.goto(karmik_url, wait_until="networkidle")
-                await page.wait_for_timeout(1200)
+                await page.wait_for_timeout(1500)
 
+            # If still on /attendance? Wait for Export Check-ins; if missing, try one direct reload
             export_btn = page.locator('button:has-text("Export Check-ins")').first
-            await export_btn.wait_for(state="visible", timeout=30_000)
+            try:
+                await export_btn.wait_for(state="visible", timeout=20_000)
+            except Exception:
+                if "/login" in page.url.lower():
+                    diag = await _describe_page(page)
+                    raise RuntimeError(f"Karmik redirected back to login before Attendance loaded. ({diag})")
+                await page.goto(attendance_url, wait_until="domcontentloaded")
+                await page.wait_for_load_state("networkidle")
+                await page.wait_for_timeout(2000)
+                try:
+                    await export_btn.wait_for(state="visible", timeout=25_000)
+                except Exception as exc:
+                    diag = await _describe_page(page)
+                    raise RuntimeError(
+                        f"Could not find 'Export Check-ins' button on Karmik Attendance page. ({diag})"
+                    ) from exc
+
             await export_btn.click()
             await page.wait_for_timeout(600)
 
