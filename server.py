@@ -6,6 +6,7 @@ Run on Render with:
 Important: Keep --workers 1 so only one scheduler runs and Playwright never
 runs two Chromium browsers simultaneously inside Render's 512 MB free tier.
 """
+import asyncio
 import atexit
 import datetime as dt
 import hmac
@@ -25,6 +26,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from flask import Flask, jsonify, redirect, render_template_string, request, send_file, session, url_for
 
+import karmik
 import run as fleet_run
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -81,8 +83,14 @@ KARMIK_JOB = {
     "title": "Karmik Guntur Check-ins",
     "desc": "Downloads Guntur check-in exports from Karmik and builds a colour-coded report showing Supervisors first, then Drivers, with totals.",
 }
+KARMIK_ADD_JOB = {
+    "id": "karmik_add_attendance",
+    "title": "Karmik Add Attendance",
+    "desc": "Adds manual Karmik attendance entries for a single date or From\u2013To date range.",
+}
 JOB_BY_ID = {j["id"]: j for j in JOB_META}
 JOB_BY_ID[KARMIK_JOB["id"]] = KARMIK_JOB
+JOB_BY_ID[KARMIK_ADD_JOB["id"]] = KARMIK_ADD_JOB
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("FLASK_SECRET_KEY") or secrets.token_hex(32)
@@ -95,6 +103,7 @@ _scheduler = None
 _daily_ops_sent_date = None
 _latest_files = {}
 _latest_karmik = None
+_latest_karmik_add = None
 _latest_dir = tempfile.mkdtemp(prefix="fleet_latest_")
 atexit.register(lambda: shutil.rmtree(_latest_dir, ignore_errors=True))
 
@@ -106,6 +115,17 @@ def _save_karmik_summary(summary):
     with _state_lock:
         _latest_karmik = {
             **summary,
+            "updated_at": _now_str(),
+        }
+
+
+def _save_karmik_add_result(result):
+    global _latest_karmik_add
+    if not result:
+        return
+    with _state_lock:
+        _latest_karmik_add = {
+            **result,
             "updated_at": _now_str(),
         }
 
@@ -461,6 +481,10 @@ def api_status():
             "date_label": _latest_karmik["date_label"] if _latest_karmik else None,
             "total": _latest_karmik["total"] if _latest_karmik else None,
         },
+        "karmik_add_meta": {
+            "ready": bool(_latest_karmik_add),
+            "updated_at": _latest_karmik_add["updated_at"] if _latest_karmik_add else None,
+        },
         "history": history,
     })
 
@@ -474,6 +498,122 @@ def api_karmik_latest():
         if not _latest_karmik:
             return jsonify({"ready": False})
         return jsonify({"ready": True, **_latest_karmik})
+
+
+@app.route("/api/karmik/add-attendance/latest")
+def api_karmik_add_latest():
+    err = _require_auth_json()
+    if err:
+        return err
+    with _state_lock:
+        if not _latest_karmik_add:
+            return jsonify({"ready": False})
+        return jsonify({"ready": True, **_latest_karmik_add})
+
+
+@app.route("/api/karmik/employees/search", methods=["POST"])
+def api_karmik_employees_search():
+    err = _require_auth_json()
+    if err:
+        return err
+    body = request.get_json(silent=True) or {}
+    query = str(body.get("query") or "").strip()
+    if len(query) < 2:
+        return jsonify({"error": "Enter at least 2 characters (name, Aadhaar, mobile, or PAN)."}), 400
+    if not _job_lock.acquire(blocking=False):
+        return jsonify({"error": "Another browser job is currently running. Please wait and retry."}), 409
+    try:
+        employees = asyncio.run(karmik.search_karmik_employees(query))
+        return jsonify({"query": query, "employees": employees})
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:
+        return jsonify({"error": str(exc) or exc.__class__.__name__}), 500
+    finally:
+        _job_lock.release()
+
+
+@app.route("/api/karmik/add-attendance", methods=["POST"])
+def api_karmik_add_attendance():
+    err = _require_auth_json()
+    if err:
+        return err
+    body = request.get_json(silent=True) or {}
+    query = str(body.get("query") or "").strip()
+    emp_code = str(body.get("emp_code") or "").strip() or None
+    from_date = str(body.get("from_date") or "").strip()
+    to_date = str(body.get("to_date") or "").strip() or from_date
+    check_in_time = str(body.get("check_in_time") or "06:00").strip()
+    check_out_time = str(body.get("check_out_time") or "11:00").strip()
+    reason = str(body.get("reason") or "").strip()
+
+    try:
+        if not query:
+            raise ValueError("Employee name, Aadhaar, mobile, or PAN is required.")
+        dates = karmik.expand_date_range(from_date, to_date)
+        ci = karmik._validate_hhmm(check_in_time, "Check-in time")
+        co = karmik._validate_hhmm(check_out_time, "Check-out time")
+        if co <= ci:
+            raise ValueError(f"Check-out time ({co}) must be later than Check-in time ({ci}).")
+        if not reason:
+            raise ValueError("Reason is required.")
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    if not _job_lock.acquire(blocking=False):
+        return jsonify({"error": "Another browser job is already running. Please wait."}), 409
+
+    job_id = "karmik_add_attendance"
+    started_at = _now_str()
+    _record_start(job_id, "manual")
+
+    def _worker():
+        try:
+            res = asyncio.run(
+                karmik.add_karmik_attendance(
+                    query=query,
+                    from_date=dates[0],
+                    to_date=dates[-1],
+                    check_in_time=ci,
+                    check_out_time=co,
+                    reason=reason,
+                    emp_code=emp_code,
+                )
+            )
+            _save_karmik_add_result(res)
+            status = "ok" if res["failed"] == 0 else "error"
+            emp_label = f"{res['employee_name']} ({res['emp_code']})" if res.get("emp_code") else res["employee_name"]
+            msg = (
+                f"{emp_label}: {res['succeeded']}/{res['total']} saved "
+                f"({res['from_date']} to {res['to_date']}, {ci}\u2013{co})."
+            )
+            _record_finish(job_id, "manual", started_at, status, msg)
+        except Exception as exc:
+            err_msg = str(exc) or exc.__class__.__name__
+            _save_karmik_add_result({
+                "employee_name": query,
+                "emp_code": emp_code or "",
+                "from_date": dates[0],
+                "to_date": dates[-1],
+                "check_in_time": ci,
+                "check_out_time": co,
+                "reason": reason,
+                "total": len(dates),
+                "succeeded": 0,
+                "failed": len(dates),
+                "error": err_msg,
+                "results": [],
+            })
+            _record_finish(job_id, "manual", started_at, "error", err_msg)
+        finally:
+            _job_lock.release()
+
+    threading.Thread(target=_worker, daemon=True, name="job-karmik-add").start()
+    label = f"{dates[0]}" if len(dates) == 1 else f"{dates[0]} to {dates[-1]} ({len(dates)} days)"
+    return jsonify({
+        "started": True,
+        "message": f"Adding attendance for '{query}' on {label} ({ci}\u2013{co}).",
+    }), 202
 
 
 @app.route("/api/trigger/<job_id>", methods=["POST", "GET"])
@@ -689,6 +829,18 @@ DASHBOARD_HTML = """<!doctype html>
     .rpill { display:inline-block; padding:3px 10px; border-radius:999px; font-size:11.5px; font-weight:700; }
     .tpill { display:inline-block; padding:3px 10px; border-radius:6px; font-size:12px; font-weight:700; }
     .karmik-search { padding:8px 12px; border-radius:8px; border:1px solid #475569; background:#0f172a; color:#f8fafc; font-size:13px; min-width:220px; }
+    .ka-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(175px,1fr)); gap:12px; margin-bottom:12px; }
+    .ka-field { display:flex; flex-direction:column; gap:5px; }
+    .ka-field label { font-size:11.5px; color:#94a3b8; font-weight:700; text-transform:uppercase; letter-spacing:.03em; }
+    .ka-field input, .ka-field select, .ka-field textarea { width:100%; padding:9px 11px; border-radius:8px; border:1px solid #475569; background:#0f172a; color:#f8fafc; font-size:13px; font-family:inherit; }
+    .ka-field textarea { resize:vertical; min-height:66px; }
+    .ka-search-row { display:flex; gap:8px; flex-wrap:wrap; align-items:flex-end; margin-bottom:12px; }
+    .ka-search-row .ka-field { flex:1; min-width:220px; }
+    .ka-note { font-size:12px; color:#94a3b8; margin:0 0 14px; line-height:1.45; }
+    .ka-msg { margin-top:10px; font-size:13px; padding:9px 12px; border-radius:8px; display:none; }
+    .ka-msg.ok { display:block; background:#052e16; border:1px solid #16a34a; color:#86efac; }
+    .ka-msg.err { display:block; background:#450a0a; border:1px solid #dc2626; color:#fca5a5; }
+    .ka-msg.info { display:block; background:#172554; border:1px solid #2563eb; color:#bfdbfe; }
     .tbl-scroll { max-height:460px; overflow-y:auto; }
     .tbl-scroll thead th { position:sticky; top:0; background:#0f172a; z-index:1; }
     .pill { display:inline-flex; align-items:center; gap:6px; padding:6px 12px; border-radius:999px; font-size:12px; font-weight:600; background:#1e293b; border:1px solid #334155; }
@@ -803,6 +955,63 @@ DASHBOARD_HTML = """<!doctype html>
 
     <div class="tab-pane" id="pane-karmik">
       <div class="karmik-hero">
+        <h2>Add Attendance (Manual Entry)</h2>
+        <p class="ka-note">Search an employee by <strong>Name, Aadhaar, Mobile, or PAN</strong>, pick the exact match, choose a single date or a <strong>From &rarr; To</strong> date range, and enter the <strong>Reason</strong>. Check-in Date and Check-out Date are automatically set to the same date for every day in the range, with the same Reason.</p>
+        <div class="ka-search-row">
+          <div class="ka-field">
+            <label for="ka-query">Employee Search (Name / Aadhaar / Mobile / PAN) *</label>
+            <input id="ka-query" type="text" placeholder="e.g. SHAIK YUNUS or mobile / Aadhaar" oninput="resetKaEmpSelection()" onkeydown="if(event.key==='Enter'){event.preventDefault();searchKarmikEmployee();}" />
+          </div>
+          <button class="gen" type="button" id="ka-search-btn" onclick="searchKarmikEmployee()" style="padding:9px 16px; flex:0 0 auto;">Search Employee</button>
+        </div>
+        <div class="ka-field" id="ka-emp-wrap" style="display:none; margin-bottom:12px;">
+          <label for="ka-emp-select">Select Exact Employee *</label>
+          <select id="ka-emp-select"></select>
+        </div>
+        <div class="ka-grid">
+          <div class="ka-field">
+            <label for="ka-from">From Date *</label>
+            <input id="ka-from" type="date" />
+          </div>
+          <div class="ka-field">
+            <label for="ka-to">To Date (optional, same as From for 1 day)</label>
+            <input id="ka-to" type="date" />
+          </div>
+          <div class="ka-field">
+            <label for="ka-in">Check-in Time *</label>
+            <input id="ka-in" type="time" value="06:00" />
+          </div>
+          <div class="ka-field">
+            <label for="ka-out">Check-out Time *</label>
+            <input id="ka-out" type="time" value="11:00" />
+          </div>
+        </div>
+        <div class="ka-field" style="margin-bottom:14px;">
+          <label for="ka-reason">Reason * (applied to all dates in From &rarr; To)</label>
+          <textarea id="ka-reason" placeholder="Enter reason for manual attendance..."></textarea>
+        </div>
+        <div class="karmik-actions">
+          <button class="send" type="button" id="ka-submit-btn" onclick="submitKarmikAdd()">Add Attendance</button>
+        </div>
+        <div class="ka-msg" id="ka-msg"></div>
+        <div id="ka-res-wrap" style="display:none; margin-top:14px;">
+          <div class="sub" id="ka-res-meta" style="margin-bottom:8px;"></div>
+          <div class="tbl-scroll" style="max-height:260px;">
+            <table>
+              <thead>
+                <tr>
+                  <th style="width:130px;">Date</th>
+                  <th style="width:100px;">Status</th>
+                  <th>Details</th>
+                </tr>
+              </thead>
+              <tbody id="ka-res-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div class="karmik-hero">
         <h2>Karmik Daily Check-in Report &mdash; Guntur Region</h2>
         <p>Downloads <strong>Guntur</strong> check-in records from Karmik Attendance and compiles a colour-coded report with <strong>Supervisors listed first</strong>, then <strong>Drivers</strong> (Emp No, Employee Name, Role, Region, Check-in Time), plus total Supervisors &amp; Drivers summary.</p>
         <div class="karmik-actions">
@@ -879,7 +1088,136 @@ DASHBOARD_HTML = """<!doctype html>
   <script>
     let busy = false;
     let lastKarmikUpdated = null;
+    let lastKarmikAddUpdated = null;
     let karmikRows = [];
+    (function initKaDates() {
+      try {
+        const todayIst = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
+        const f = document.getElementById('ka-from');
+        const t = document.getElementById('ka-to');
+        if (f && !f.value) f.value = todayIst;
+        if (t && !t.value) t.value = todayIst;
+      } catch (e) {}
+    })();
+    function resetKaEmpSelection() {
+      const wrap = document.getElementById('ka-emp-wrap');
+      const sel = document.getElementById('ka-emp-select');
+      if (wrap) wrap.style.display = 'none';
+      if (sel) sel.innerHTML = '';
+    }
+    function showKaMsg(msg, kind='info') {
+      const el = document.getElementById('ka-msg');
+      el.textContent = msg;
+      el.className = 'ka-msg ' + kind;
+    }
+    async function searchKarmikEmployee() {
+      const q = document.getElementById('ka-query').value.trim();
+      if (q.length < 2) {
+        showKaMsg('Enter at least 2 characters to search.', 'err');
+        return;
+      }
+      const btn = document.getElementById('ka-search-btn');
+      btn.disabled = true;
+      showKaMsg('Searching employees on Karmik...', 'info');
+      try {
+        const res = await fetch('/api/karmik/employees/search', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ query: q }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showKaMsg(data.error || 'Search failed.', 'err');
+          return;
+        }
+        const list = data.employees || [];
+        const wrap = document.getElementById('ka-emp-wrap');
+        const sel = document.getElementById('ka-emp-select');
+        if (!list.length) {
+          wrap.style.display = 'none';
+          sel.innerHTML = '';
+          showKaMsg(`No employees found matching "${q}".`, 'err');
+          return;
+        }
+        sel.innerHTML = list.map(e => {
+          const val = esc(e.emp_code || '');
+          const label = e.emp_code ? `${e.name} — ${e.emp_code}` : e.name;
+          return `<option value="${val}">${esc(label)}</option>`;
+        }).join('');
+        wrap.style.display = 'flex';
+        showKaMsg(`Found ${list.length} matching employee${list.length > 1 ? 's' : ''}. Confirm the selection above.`, 'ok');
+      } catch (e) {
+        showKaMsg('Network error: ' + e.message, 'err');
+      } finally {
+        btn.disabled = false;
+      }
+    }
+    async function submitKarmikAdd() {
+      const query = document.getElementById('ka-query').value.trim();
+      const empWrap = document.getElementById('ka-emp-wrap');
+      const empSel = document.getElementById('ka-emp-select');
+      const emp_code = (empWrap.style.display !== 'none' && empSel.value) ? empSel.value : '';
+      const from_date = document.getElementById('ka-from').value.trim();
+      const to_date = document.getElementById('ka-to').value.trim() || from_date;
+      const check_in_time = document.getElementById('ka-in').value.trim() || '06:00';
+      const check_out_time = document.getElementById('ka-out').value.trim() || '11:00';
+      const reason = document.getElementById('ka-reason').value.trim();
+      if (!query) { showKaMsg('Please enter an employee name, Aadhaar, mobile, or PAN.', 'err'); return; }
+      if (!from_date) { showKaMsg('Please select a From Date.', 'err'); return; }
+      if (to_date < from_date) { showKaMsg('To Date cannot be earlier than From Date.', 'err'); return; }
+      if (check_out_time <= check_in_time) { showKaMsg('Check-out Time must be later than Check-in Time.', 'err'); return; }
+      if (!reason) { showKaMsg('Please enter a Reason.', 'err'); return; }
+      setButtonsDisabled(true);
+      showKaMsg('Submitting attendance request...', 'info');
+      try {
+        const res = await fetch('/api/karmik/add-attendance', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ query, emp_code, from_date, to_date, check_in_time, check_out_time, reason }),
+        });
+        const data = await res.json();
+        showKaMsg(data.message || data.error || 'Request submitted.', res.ok ? 'info' : 'err');
+        await refresh();
+      } catch (e) {
+        showKaMsg('Network error: ' + e.message, 'err');
+        setButtonsDisabled(false);
+      }
+    }
+    async function loadKarmikAddLatest() {
+      try {
+        const res = await fetch('/api/karmik/add-attendance/latest');
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!data.ready) return;
+        lastKarmikAddUpdated = data.updated_at;
+        const empLabel = data.emp_code ? `${data.employee_name} (${data.emp_code})` : data.employee_name;
+        if (data.error) {
+          showKaMsg(`${empLabel}: ${data.error}`, 'err');
+        } else {
+          const kind = data.failed === 0 ? 'ok' : 'err';
+          showKaMsg(`${empLabel}: ${data.succeeded}/${data.total} saved (${data.from_date} to ${data.to_date}, ${data.check_in_time}–${data.check_out_time}).`, kind);
+        }
+        const wrap = document.getElementById('ka-res-wrap');
+        const meta = document.getElementById('ka-res-meta');
+        const tbody = document.getElementById('ka-res-tbody');
+        const rows = data.results || [];
+        if (rows.length) {
+          wrap.style.display = 'block';
+          meta.textContent = `Last run (${data.updated_at}) · Reason: "${data.reason}"`;
+          tbody.innerHTML = rows.map(r =>
+            `<tr>` +
+            `<td>${esc(r.date)}</td>` +
+            `<td><span class="badge ${esc(r.status)}">${esc(r.status)}</span></td>` +
+            `<td>${esc(r.message)}</td>` +
+            `</tr>`
+          ).join('');
+        } else {
+          wrap.style.display = 'none';
+        }
+      } catch (e) {
+        console.error(e);
+      }
+    }
     function switchTab(name) {
       document.getElementById('tab-btn-fleet').classList.toggle('active', name === 'fleet');
       document.getElementById('tab-btn-karmik').classList.toggle('active', name === 'karmik');
@@ -1059,6 +1397,10 @@ DASHBOARD_HTML = """<!doctype html>
         const km = data.karmik_meta || {};
         if (km.ready && km.updated_at && km.updated_at !== lastKarmikUpdated) {
           await loadKarmikLatest();
+        }
+        const kam = data.karmik_add_meta || {};
+        if (kam.ready && kam.updated_at && kam.updated_at !== lastKarmikAddUpdated) {
+          await loadKarmikAddLatest();
         }
 
         const hw = document.getElementById('history-wrap');

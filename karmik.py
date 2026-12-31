@@ -1042,3 +1042,426 @@ def build_karmik_pdf(data, report_date_label, stamp, out_path):
         canvasmaker=lambda *args, **kwargs: _NumberedCanvas(*args, footer_text=footer, **kwargs),
     )
     return out_path
+
+
+# ---------------------------------------------------------------------------
+# Manual "Add Attendance" automation (single date or From -> To date range)
+# ---------------------------------------------------------------------------
+
+def _parse_iso_date(date_str, label="Date"):
+    s = str(date_str or "").strip()
+    try:
+        return dt.date.fromisoformat(s)
+    except ValueError as exc:
+        raise ValueError(f"{label} must be in YYYY-MM-DD format (got '{s}').") from exc
+
+
+def _validate_hhmm(time_str, label="Time"):
+    s = str(time_str or "").strip()
+    m = re.fullmatch(r"([01]\d|2[0-3]):([0-5]\d)", s)
+    if not m:
+        raise ValueError(f"{label} must be in 24-hour HH:MM format (got '{s}').")
+    return s
+
+
+def expand_date_range(from_date, to_date=None, max_days=31):
+    """Expand an inclusive From -> To date range into sorted YYYY-MM-DD strings."""
+    start = _parse_iso_date(from_date, "From date")
+    end = _parse_iso_date(to_date, "To date") if str(to_date or "").strip() else start
+    if end < start:
+        raise ValueError(
+            f"To date ({end.isoformat()}) cannot be earlier than From date ({start.isoformat()})."
+        )
+    span = (end - start).days + 1
+    if span > max_days:
+        raise ValueError(
+            f"Date range spans {span} days; please submit at most {max_days} days at a time."
+        )
+    return [(start + dt.timedelta(days=i)).isoformat() for i in range(span)]
+
+
+async def _login_and_open_attendance(page, karmik_url):
+    """Log into Karmik using KARMIK_USER/KARMIK_PASSWORD and open /attendance."""
+    user = (os.environ.get("KARMIK_USER") or "").strip()
+    password = os.environ.get("KARMIK_PASSWORD") or ""
+    if not user or not password:
+        raise ValueError(
+            "KARMIK_USER and KARMIK_PASSWORD environment variables must be set."
+        )
+
+    await page.goto(karmik_url, wait_until="domcontentloaded")
+    await page.wait_for_load_state("networkidle")
+    await page.wait_for_timeout(800)
+
+    email_loc = page.locator(
+        '#email, input[type="email"], input[name*="email" i]'
+    ).first
+    pwd_loc = page.locator('#password, input[type="password"]').first
+    if await email_loc.count() > 0 and await email_loc.is_visible():
+        await email_loc.fill(user)
+        await pwd_loc.fill(password)
+        await page.locator(
+            'button[type="submit"], button:has-text("Sign in"), button:has-text("Log in")'
+        ).first.click()
+        try:
+            await page.wait_for_url(
+                lambda u: "/login" not in u.lower(), timeout=30_000
+            )
+        except Exception:
+            diag = await _describe_page(page)
+            raise RuntimeError(
+                f"Karmik login did not redirect away from /login. "
+                f"Verify KARMIK_USER and KARMIK_PASSWORD. ({diag})"
+            )
+        await page.wait_for_load_state("networkidle")
+        await page.wait_for_timeout(1200)
+
+    if "/login" in page.url.lower():
+        diag = await _describe_page(page)
+        raise RuntimeError(
+            f"Karmik login failed. Verify KARMIK_USER and KARMIK_PASSWORD. ({diag})"
+        )
+
+    parsed = urllib.parse.urlsplit(karmik_url)
+    attendance_url = f"{parsed.scheme}://{parsed.netloc}/attendance"
+    att_nav = page.locator(
+        'a[href="/attendance"], aside a:has-text("Attendance"), nav a:has-text("Attendance")'
+    ).first
+    if "/attendance" not in page.url.lower():
+        try:
+            await att_nav.wait_for(state="visible", timeout=15_000)
+            await att_nav.click()
+            await page.wait_for_url(
+                lambda u: "/attendance" in u.lower(), timeout=15_000
+            )
+        except Exception:
+            await page.goto(attendance_url, wait_until="domcontentloaded")
+        await page.wait_for_load_state("networkidle")
+        await page.wait_for_timeout(1200)
+
+    add_btn = page.locator('button:has-text("Add Attendance")').first
+    try:
+        await add_btn.wait_for(state="visible", timeout=20_000)
+    except Exception:
+        if "/login" in page.url.lower():
+            diag = await _describe_page(page)
+            raise RuntimeError(
+                f"Karmik redirected back to login before Attendance loaded. ({diag})"
+            )
+        await page.goto(attendance_url, wait_until="domcontentloaded")
+        await page.wait_for_load_state("networkidle")
+        await page.wait_for_timeout(1500)
+        try:
+            await add_btn.wait_for(state="visible", timeout=25_000)
+        except Exception as exc:
+            diag = await _describe_page(page)
+            raise RuntimeError(
+                f"Could not find 'Add Attendance' button on Karmik Attendance page. ({diag})"
+            ) from exc
+    return add_btn
+
+
+async def _open_add_attendance_modal(page, add_btn):
+    """Open the Add Attendance modal and return its locator."""
+    await add_btn.click()
+    modal = page.locator('div.max-w-md:has(h2:has-text("Add Attendance"))').first
+    await modal.wait_for(state="visible", timeout=12_000)
+    await page.wait_for_timeout(300)
+    return modal
+
+
+async def _search_employee_dropdown(modal, page, query):
+    """Open the Employee dropdown inside the Add Attendance modal and search."""
+    q = str(query or "").strip()
+    if not q:
+        raise ValueError("Employee search query is required.")
+
+    dd_wrap = modal.locator("div.relative").first
+    trigger = dd_wrap.locator('button[type="button"]').first
+    await trigger.wait_for(state="visible", timeout=10_000)
+    await trigger.click()
+
+    search_inp = dd_wrap.locator('input[placeholder*="Search by name" i]').first
+    await search_inp.wait_for(state="visible", timeout=10_000)
+    await search_inp.fill(q)
+
+    search_btn = dd_wrap.locator('button[type="button"]:has-text("Search")').first
+    await search_btn.click()
+
+    # Wait for network search request and DOM results to render
+    try:
+        await page.wait_for_load_state("networkidle", timeout=12_000)
+    except Exception:
+        pass
+    await page.wait_for_timeout(1000)
+
+    # Extract employee result buttons inside the scrollable list container
+    items = await dd_wrap.evaluate("""(el) => {
+        const clean = s => (s || '').replace(/\\s+/g, ' ').trim();
+        const popover = el.querySelector('div.absolute');
+        if (!popover) return [];
+        const buttons = [...popover.querySelectorAll('button[type="button"]')];
+        const out = [];
+        buttons.forEach((btn, idx) => {
+            const label = clean(btn.innerText);
+            if (!label || label.toLowerCase() === 'search') return;
+            const nameEl = btn.querySelector('.font-medium');
+            const codeEl = btn.querySelector('.text-xs.truncate, .min-w-0 > div:nth-child(2)');
+            const name = nameEl ? clean(nameEl.innerText) : label;
+            const emp_code = codeEl ? clean(codeEl.innerText) : '';
+            out.push({ idx, name, emp_code, raw: label });
+        });
+        return out;
+    }""")
+    return dd_wrap, items
+
+
+async def search_karmik_employees(query):
+    """Search employees via Karmik's Add Attendance dropdown (read-only)."""
+    q = str(query or "").strip()
+    if len(q) < 2:
+        raise ValueError("Enter at least 2 characters to search (name, Aadhaar, mobile, or PAN).")
+    karmik_url = (os.environ.get("KARMIK_URL") or KARMIK_URL).strip()
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(
+            headless=True,
+            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+        )
+        try:
+            ctx = await browser.new_context(viewport={"width": 1440, "height": 900})
+            page = await ctx.new_page()
+            page.set_default_timeout(45_000)
+
+            add_btn = await _login_and_open_attendance(page, karmik_url)
+            modal = await _open_add_attendance_modal(page, add_btn)
+            _, items = await _search_employee_dropdown(modal, page, q)
+            return [{"name": it["name"], "emp_code": it["emp_code"]} for it in items]
+        finally:
+            await browser.close()
+
+
+def _pick_matching_employee(items, query, emp_code=None):
+    """Select an unambiguous employee match from dropdown search results."""
+    if not items:
+        raise ValueError(f"No employee found matching '{query}'.")
+
+    target_code = str(emp_code or "").strip().lower()
+    if target_code:
+        exact_code = [
+            it for it in items if str(it.get("emp_code") or "").strip().lower() == target_code
+        ]
+        if len(exact_code) == 1:
+            return exact_code[0]
+        if not exact_code:
+            avail = ", ".join(
+                f"{it['name']} ({it['emp_code']})" if it.get("emp_code") else it["name"]
+                for it in items
+            )
+            raise ValueError(
+                f"Employee code '{emp_code}' not found in search results for '{query}'. Found: {avail}"
+            )
+        return exact_code[0]
+
+    if len(items) == 1:
+        return items[0]
+
+    q_norm = re.sub(r"\s+", " ", str(query or "").strip().lower())
+    exact_name = [
+        it for it in items
+        if re.sub(r"\s+", " ", str(it.get("name") or "").strip().lower()) == q_norm
+    ]
+    if len(exact_name) == 1:
+        return exact_name[0]
+
+    choices = ", ".join(
+        f"{it['name']} ({it['emp_code']})" if it.get("emp_code") else it["name"]
+        for it in items[:10]
+    )
+    raise ValueError(
+        f"Multiple employees matched '{query}'. Please search & select the exact employee: {choices}"
+    )
+
+
+async def _fill_add_attendance_modal(
+    modal, page, query, date_str, check_in_time, check_out_time, reason, emp_code=None
+):
+    """Fill the Add Attendance modal for one date and return the chosen employee dict."""
+    dd_wrap, items = await _search_employee_dropdown(modal, page, query)
+    chosen = _pick_matching_employee(items, query, emp_code=emp_code)
+
+    # Click the exact result button inside the popover
+    popover_btns = dd_wrap.locator('div.absolute button[type="button"]')
+    await popover_btns.nth(chosen["idx"]).click()
+    await page.wait_for_timeout(300)
+
+    # Check-in Date and Check-out Date MUST be the same date
+    date_inputs = modal.locator('input[type="date"]')
+    if await date_inputs.count() < 2:
+        raise RuntimeError("Could not find both Check-in Date and Check-out Date fields in modal.")
+    await date_inputs.nth(0).fill(date_str)
+    await date_inputs.nth(1).fill(date_str)
+
+    # Check-in Time and Check-out Time
+    time_inputs = modal.locator('input[type="time"]')
+    if await time_inputs.count() < 2:
+        raise RuntimeError("Could not find both Check-in Time and Check-out Time fields in modal.")
+    await time_inputs.nth(0).fill(check_in_time)
+    await time_inputs.nth(1).fill(check_out_time)
+
+    # Reason (same reason applied to every date in the range)
+    reason_box = modal.locator("textarea").first
+    await reason_box.fill(reason)
+    await page.wait_for_timeout(200)
+    return {"name": chosen["name"], "emp_code": chosen["emp_code"]}
+
+
+async def add_karmik_attendance(
+    query,
+    from_date,
+    to_date=None,
+    check_in_time="06:00",
+    check_out_time="11:00",
+    reason="",
+    emp_code=None,
+    dry_run=False,
+):
+    """Add manual attendance in Karmik for one date or an inclusive From -> To range.
+
+    For every date in the range:
+      - Check-in Date == Check-out Date == date
+      - Check-in Time == check_in_time (default 06:00)
+      - Check-out Time == check_out_time (default 11:00)
+      - Reason == reason (shared across the entire range)
+    """
+    q = str(query or "").strip()
+    if not q:
+        raise ValueError("Employee name, Aadhaar, mobile, or PAN is required.")
+    dates = expand_date_range(from_date, to_date)
+    ci_time = _validate_hhmm(check_in_time, "Check-in time")
+    co_time = _validate_hhmm(check_out_time, "Check-out time")
+    if co_time <= ci_time:
+        raise ValueError(
+            f"Check-out time ({co_time}) must be later than Check-in time ({ci_time})."
+        )
+    reason_clean = str(reason or "").strip()
+    if not reason_clean:
+        raise ValueError("Reason is required.")
+
+    karmik_url = (os.environ.get("KARMIK_URL") or KARMIK_URL).strip()
+    chosen_emp = None
+    results = []
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(
+            headless=True,
+            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+        )
+        try:
+            ctx = await browser.new_context(viewport={"width": 1440, "height": 900})
+            page = await ctx.new_page()
+            page.set_default_timeout(45_000)
+
+            add_btn = await _login_and_open_attendance(page, karmik_url)
+
+            for idx, date_str in enumerate(dates):
+                modal = await _open_add_attendance_modal(page, add_btn)
+                try:
+                    emp = await _fill_add_attendance_modal(
+                        modal,
+                        page,
+                        query=q,
+                        date_str=date_str,
+                        check_in_time=ci_time,
+                        check_out_time=co_time,
+                        reason=reason_clean,
+                        emp_code=emp_code or (chosen_emp["emp_code"] if chosen_emp else None),
+                    )
+                    chosen_emp = chosen_emp or emp
+                except Exception as exc:
+                    # Close modal cleanly before failing or moving on
+                    cancel_btn = modal.locator('button:has-text("Cancel")').first
+                    if await cancel_btn.count() > 0 and await cancel_btn.is_visible():
+                        await cancel_btn.click()
+                    if idx == 0:
+                        raise
+                    results.append({"date": date_str, "status": "error", "message": str(exc)})
+                    continue
+
+                save_btn = modal.locator('button[type="submit"]:has-text("Save Attendance")').first
+                if not await save_btn.is_enabled():
+                    cancel_btn = modal.locator('button:has-text("Cancel")').first
+                    if await cancel_btn.count() > 0 and await cancel_btn.is_visible():
+                        await cancel_btn.click()
+                    results.append({
+                        "date": date_str,
+                        "status": "error",
+                        "message": "Save Attendance button remained disabled after filling all fields.",
+                    })
+                    continue
+
+                if dry_run:
+                    vals = await modal.evaluate("""(el) => ({
+                        dates: [...el.querySelectorAll('input[type="date"]')].map(i => i.value),
+                        times: [...el.querySelectorAll('input[type="time"]')].map(i => i.value),
+                        reason: (el.querySelector('textarea') || {}).value || '',
+                    })""")
+                    cancel_btn = modal.locator('button:has-text("Cancel")').first
+                    if await cancel_btn.count() > 0 and await cancel_btn.is_visible():
+                        await cancel_btn.click()
+                    await modal.wait_for(state="hidden", timeout=5_000)
+                    results.append({
+                        "date": date_str,
+                        "status": "dry_run",
+                        "message": f"Verified form: dates={vals['dates']}, times={vals['times']}, reason='{vals['reason']}'",
+                    })
+                    continue
+
+                await save_btn.click()
+                try:
+                    await modal.wait_for(state="hidden", timeout=15_000)
+                    await page.wait_for_timeout(400)
+                    results.append({
+                        "date": date_str,
+                        "status": "ok",
+                        "message": f"Saved {date_str} ({ci_time}\u2013{co_time}).",
+                    })
+                except Exception:
+                    err_txt = await modal.evaluate("""(el) => {
+                        const clean = s => (s || '').replace(/\\s+/g, ' ').trim();
+                        const alerts = [...el.querySelectorAll('[role="alert"], .text-red-500, .text-red-600, .text-rose-500, p')]
+                            .map(n => clean(n.innerText))
+                            .filter(t => t && /error|fail|already|exist|invalid|required|duplicate/i.test(t));
+                        return alerts[0] || '';
+                    }""")
+                    cancel_btn = modal.locator('button:has-text("Cancel")').first
+                    if await cancel_btn.count() > 0 and await cancel_btn.is_visible():
+                        await cancel_btn.click()
+                        try:
+                            await modal.wait_for(state="hidden", timeout=5_000)
+                        except Exception:
+                            pass
+                    results.append({
+                        "date": date_str,
+                        "status": "error",
+                        "message": err_txt or "Modal stayed open after clicking Save Attendance.",
+                    })
+        finally:
+            await browser.close()
+
+    succeeded = sum(1 for r in results if r["status"] in ("ok", "dry_run"))
+    failed = sum(1 for r in results if r["status"] == "error")
+    return {
+        "employee_name": chosen_emp["name"] if chosen_emp else q,
+        "emp_code": chosen_emp["emp_code"] if chosen_emp else (emp_code or ""),
+        "from_date": dates[0],
+        "to_date": dates[-1],
+        "check_in_time": ci_time,
+        "check_out_time": co_time,
+        "reason": reason_clean,
+        "dry_run": bool(dry_run),
+        "total": len(results),
+        "succeeded": succeeded,
+        "failed": failed,
+        "results": results,
+    }
