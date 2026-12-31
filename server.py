@@ -541,22 +541,36 @@ def api_karmik_add_attendance():
     body = request.get_json(silent=True) or {}
     query = str(body.get("query") or "").strip()
     emp_code = str(body.get("emp_code") or "").strip() or None
-    from_date = str(body.get("from_date") or "").strip()
-    to_date = str(body.get("to_date") or "").strip() or from_date
     check_in_time = str(body.get("check_in_time") or "06:00").strip()
     check_out_time = str(body.get("check_out_time") or "11:30").strip()
-    reason = str(body.get("reason") or "").strip()
+    raw_entries = body.get("entries")
 
     try:
         if not query:
             raise ValueError("Employee name, Aadhaar, mobile, or PAN is required.")
-        dates = karmik.expand_date_range(from_date, to_date)
         ci = karmik._validate_hhmm(check_in_time, "Check-in time")
         co = karmik._validate_hhmm(check_out_time, "Check-out time")
         if co <= ci:
             raise ValueError(f"Check-out time ({co}) must be later than Check-in time ({ci}).")
-        if not reason:
-            raise ValueError("Reason is required.")
+        if raw_entries is not None:
+            entries = karmik.normalize_attendance_entries(raw_entries)
+            dates = [e["date"] for e in entries]
+            reason_summary = (
+                entries[0]["reason"]
+                if len({e["reason"] for e in entries}) == 1
+                else f"{len({e['reason'] for e in entries})} different reasons"
+            )
+            mode_label = "individual"
+        else:
+            from_date = str(body.get("from_date") or "").strip()
+            to_date = str(body.get("to_date") or "").strip() or from_date
+            reason = str(body.get("reason") or "").strip()
+            dates = karmik.expand_date_range(from_date, to_date)
+            if not reason:
+                raise ValueError("Reason is required.")
+            entries = None
+            reason_summary = reason
+            mode_label = "range"
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
 
@@ -569,23 +583,39 @@ def api_karmik_add_attendance():
 
     def _worker():
         try:
-            res = asyncio.run(
-                karmik.add_karmik_attendance(
-                    query=query,
-                    from_date=dates[0],
-                    to_date=dates[-1],
-                    check_in_time=ci,
-                    check_out_time=co,
-                    reason=reason,
-                    emp_code=emp_code,
+            if entries is not None:
+                res = asyncio.run(
+                    karmik.add_karmik_attendance(
+                        query=query,
+                        check_in_time=ci,
+                        check_out_time=co,
+                        emp_code=emp_code,
+                        entries=entries,
+                    )
                 )
-            )
+            else:
+                res = asyncio.run(
+                    karmik.add_karmik_attendance(
+                        query=query,
+                        from_date=dates[0],
+                        to_date=dates[-1],
+                        check_in_time=ci,
+                        check_out_time=co,
+                        reason=reason_summary,
+                        emp_code=emp_code,
+                    )
+                )
             _save_karmik_add_result(res)
             status = "ok" if res["failed"] == 0 else "error"
             emp_label = f"{res['employee_name']} ({res['emp_code']})" if res.get("emp_code") else res["employee_name"]
+            span_label = (
+                f"{res['total']} individual date{'s' if res['total'] != 1 else ''}"
+                if res.get("mode") == "individual"
+                else f"{res['from_date']} to {res['to_date']}"
+            )
             msg = (
                 f"{emp_label}: {res['succeeded']}/{res['total']} saved "
-                f"({res['from_date']} to {res['to_date']}, {res['check_in_time']}\u2013{res['check_out_time']})."
+                f"({span_label}, {res['check_in_time']}\u2013{res['check_out_time']})."
             )
             _record_finish(job_id, "manual", started_at, status, msg)
         except Exception as exc:
@@ -593,11 +623,12 @@ def api_karmik_add_attendance():
             _save_karmik_add_result({
                 "employee_name": query,
                 "emp_code": emp_code or "",
-                "from_date": dates[0],
-                "to_date": dates[-1],
+                "from_date": min(dates),
+                "to_date": max(dates),
                 "check_in_time": ci,
                 "check_out_time": co,
-                "reason": reason,
+                "reason": reason_summary,
+                "mode": mode_label,
                 "total": len(dates),
                 "succeeded": 0,
                 "failed": len(dates),
@@ -609,10 +640,13 @@ def api_karmik_add_attendance():
             _job_lock.release()
 
     threading.Thread(target=_worker, daemon=True, name="job-karmik-add").start()
-    label = f"{dates[0]}" if len(dates) == 1 else f"{dates[0]} to {dates[-1]} ({len(dates)} days)"
+    if entries is not None:
+        label = f"{len(entries)} date{'s' if len(entries) != 1 else ''} with individual reasons"
+    else:
+        label = f"{dates[0]}" if len(dates) == 1 else f"{dates[0]} to {dates[-1]} ({len(dates)} days)"
     return jsonify({
         "started": True,
-        "message": f"Adding attendance for '{query}' on {label} ({ci}\u2013{co}).",
+        "message": f"Adding attendance for '{query}' on {label}.",
     }), 202
 
 
@@ -841,6 +875,14 @@ DASHBOARD_HTML = """<!doctype html>
     .ka-msg.ok { display:block; background:#052e16; border:1px solid #16a34a; color:#86efac; }
     .ka-msg.err { display:block; background:#450a0a; border:1px solid #dc2626; color:#fca5a5; }
     .ka-msg.info { display:block; background:#172554; border:1px solid #2563eb; color:#bfdbfe; }
+    .ka-modes { display:flex; gap:8px; margin-bottom:14px; background:#0f172a; border:1px solid #334155; padding:4px; border-radius:10px; }
+    .ka-mode-btn { flex:1; border:0; border-radius:7px; padding:8px 12px; background:transparent; color:#94a3b8; font-weight:700; font-size:12.5px; cursor:pointer; }
+    .ka-mode-btn.active { background:#2563eb; color:#fff; }
+    .ka-entry-row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:8px; }
+    .ka-entry-row input[type="date"] { flex:0 0 170px; padding:8px 10px; border-radius:8px; border:1px solid #475569; background:#0f172a; color:#f8fafc; font-size:13px; }
+    .ka-entry-row input[type="text"] { flex:1; min-width:200px; padding:8px 10px; border-radius:8px; border:1px solid #475569; background:#0f172a; color:#f8fafc; font-size:13px; }
+    .ka-rm-btn { border:1px solid #475569; background:#0f172a; color:#fca5a5; border-radius:8px; padding:7px 11px; font-weight:700; font-size:13px; cursor:pointer; }
+    .ka-rm-btn:hover { background:#450a0a; border-color:#dc2626; }
     .tbl-scroll { max-height:460px; overflow-y:auto; }
     .tbl-scroll thead th { position:sticky; top:0; background:#0f172a; z-index:1; }
     .pill { display:inline-flex; align-items:center; gap:6px; padding:6px 12px; border-radius:999px; font-size:12px; font-weight:600; background:#1e293b; border:1px solid #334155; }
@@ -956,7 +998,7 @@ DASHBOARD_HTML = """<!doctype html>
     <div class="tab-pane" id="pane-karmik">
       <div class="karmik-hero">
         <h2>Add Attendance (Manual Entry)</h2>
-        <p class="ka-note">Search an employee by <strong>Name, Aadhaar, Mobile, or PAN</strong>, pick the exact match, choose a single date or a <strong>From &rarr; To</strong> date range, and enter the <strong>Reason</strong>. Check-in Date and Check-out Date are automatically set to the same date, times are picked automatically inside the employee&rsquo;s project window (<strong>06:00</strong> check-in, <strong>11:30</strong> check-out for Guntur #601), and the same Reason is applied to every date.</p>
+        <p class="ka-note">Search an employee by <strong>Name, Aadhaar, Mobile, or PAN</strong>, pick the exact match, then use either <strong>From &rarr; To Range</strong> (one shared Reason for every day) or <strong>Individual Dates</strong> (separate Date + Reason per row). Check-in Date and Check-out Date are always identical, and times are auto-picked inside the employee&rsquo;s project window (<strong>06:00</strong>&ndash;<strong>11:30</strong> for Guntur #601).</p>
         <div class="ka-search-row">
           <div class="ka-field">
             <label for="ka-query">Employee Search (Name / Aadhaar / Mobile / PAN) *</label>
@@ -968,19 +1010,29 @@ DASHBOARD_HTML = """<!doctype html>
           <label for="ka-emp-select">Select Exact Employee *</label>
           <select id="ka-emp-select"></select>
         </div>
-        <div class="ka-grid">
-          <div class="ka-field">
-            <label for="ka-from">From Date *</label>
-            <input id="ka-from" type="date" />
+        <div class="ka-modes">
+          <button type="button" class="ka-mode-btn active" id="ka-mode-range" onclick="setKaMode('range')">From &rarr; To Range (Same Reason)</button>
+          <button type="button" class="ka-mode-btn" id="ka-mode-individual" onclick="setKaMode('individual')">Individual Dates (Separate Reason Each)</button>
+        </div>
+        <div id="ka-panel-range">
+          <div class="ka-grid">
+            <div class="ka-field">
+              <label for="ka-from">From Date *</label>
+              <input id="ka-from" type="date" />
+            </div>
+            <div class="ka-field">
+              <label for="ka-to">To Date (optional, same as From for 1 day)</label>
+              <input id="ka-to" type="date" />
+            </div>
           </div>
-          <div class="ka-field">
-            <label for="ka-to">To Date (optional, same as From for 1 day)</label>
-            <input id="ka-to" type="date" />
+          <div class="ka-field" style="margin-bottom:14px;">
+            <label for="ka-reason">Reason * (applied to all dates in From &rarr; To)</label>
+            <textarea id="ka-reason" placeholder="Enter reason for manual attendance..."></textarea>
           </div>
         </div>
-        <div class="ka-field" style="margin-bottom:14px;">
-          <label for="ka-reason">Reason * (applied to all dates in From &rarr; To)</label>
-          <textarea id="ka-reason" placeholder="Enter reason for manual attendance..."></textarea>
+        <div id="ka-panel-individual" style="display:none; margin-bottom:14px;">
+          <div id="ka-entries-list"></div>
+          <button type="button" class="gen" onclick="addKaEntryRow()" style="padding:8px 14px; flex:0 0 auto; margin-top:4px;">+ Add Another Date</button>
         </div>
         <div class="karmik-actions">
           <button class="send" type="button" id="ka-submit-btn" onclick="submitKarmikAdd()">Add Attendance</button>
@@ -992,8 +1044,9 @@ DASHBOARD_HTML = """<!doctype html>
             <table>
               <thead>
                 <tr>
-                  <th style="width:130px;">Date</th>
-                  <th style="width:100px;">Status</th>
+                  <th style="width:120px;">Date</th>
+                  <th style="width:180px;">Reason</th>
+                  <th style="width:95px;">Status</th>
                   <th>Details</th>
                 </tr>
               </thead>
@@ -1082,14 +1135,53 @@ DASHBOARD_HTML = """<!doctype html>
     let lastKarmikUpdated = null;
     let lastKarmikAddUpdated = null;
     let karmikRows = [];
-    (function initKaDates() {
+    let kaMode = 'range';
+    function getTodayIst() {
       try {
-        const todayIst = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
-        const f = document.getElementById('ka-from');
-        const t = document.getElementById('ka-to');
-        if (f && !f.value) f.value = todayIst;
-        if (t && !t.value) t.value = todayIst;
-      } catch (e) {}
+        return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
+      } catch (e) {
+        return '';
+      }
+    }
+    function setKaMode(mode) {
+      kaMode = mode === 'individual' ? 'individual' : 'range';
+      document.getElementById('ka-mode-range').classList.toggle('active', kaMode === 'range');
+      document.getElementById('ka-mode-individual').classList.toggle('active', kaMode === 'individual');
+      document.getElementById('ka-panel-range').style.display = kaMode === 'range' ? 'block' : 'none';
+      document.getElementById('ka-panel-individual').style.display = kaMode === 'individual' ? 'block' : 'none';
+      if (kaMode === 'individual' && !document.querySelectorAll('#ka-entries-list .ka-entry-row').length) {
+        addKaEntryRow(getTodayIst(), '');
+      }
+    }
+    function addKaEntryRow(dateVal='', reasonVal='') {
+      const list = document.getElementById('ka-entries-list');
+      const row = document.createElement('div');
+      row.className = 'ka-entry-row';
+      row.innerHTML =
+        `<input type="date" class="ka-row-date" value="${esc(dateVal)}" aria-label="Date" />` +
+        `<input type="text" class="ka-row-reason" value="${esc(reasonVal)}" placeholder="Reason for this date..." aria-label="Reason" />` +
+        `<button type="button" class="ka-rm-btn" onclick="removeKaEntryRow(this)" title="Remove row">&times;</button>`;
+      list.appendChild(row);
+    }
+    function removeKaEntryRow(btn) {
+      const list = document.getElementById('ka-entries-list');
+      const rows = list.querySelectorAll('.ka-entry-row');
+      if (rows.length <= 1) {
+        rows[0].querySelector('.ka-row-date').value = getTodayIst();
+        rows[0].querySelector('.ka-row-reason').value = '';
+        return;
+      }
+      btn.closest('.ka-entry-row').remove();
+    }
+    (function initKaDates() {
+      const todayIst = getTodayIst();
+      const f = document.getElementById('ka-from');
+      const t = document.getElementById('ka-to');
+      if (f && !f.value) f.value = todayIst;
+      if (t && !t.value) t.value = todayIst;
+      if (document.getElementById('ka-entries-list')) {
+        addKaEntryRow(todayIst, '');
+      }
     })();
     function resetKaEmpSelection() {
       const wrap = document.getElementById('ka-emp-wrap');
@@ -1149,20 +1241,41 @@ DASHBOARD_HTML = """<!doctype html>
       const empWrap = document.getElementById('ka-emp-wrap');
       const empSel = document.getElementById('ka-emp-select');
       const emp_code = (empWrap.style.display !== 'none' && empSel.value) ? empSel.value : '';
-      const from_date = document.getElementById('ka-from').value.trim();
-      const to_date = document.getElementById('ka-to').value.trim() || from_date;
-      const reason = document.getElementById('ka-reason').value.trim();
       if (!query) { showKaMsg('Please enter an employee name, Aadhaar, mobile, or PAN.', 'err'); return; }
-      if (!from_date) { showKaMsg('Please select a From Date.', 'err'); return; }
-      if (to_date < from_date) { showKaMsg('To Date cannot be earlier than From Date.', 'err'); return; }
-      if (!reason) { showKaMsg('Please enter a Reason.', 'err'); return; }
+
+      let payload;
+      if (kaMode === 'individual') {
+        const rowEls = [...document.querySelectorAll('#ka-entries-list .ka-entry-row')];
+        const entries = [];
+        const seen = new Set();
+        for (let i = 0; i < rowEls.length; i++) {
+          const d = rowEls[i].querySelector('.ka-row-date').value.trim();
+          const r = rowEls[i].querySelector('.ka-row-reason').value.trim();
+          if (!d) { showKaMsg(`Please select a Date for row #${i + 1}.`, 'err'); return; }
+          if (!r) { showKaMsg(`Please enter a Reason for ${d}.`, 'err'); return; }
+          if (seen.has(d)) { showKaMsg(`Duplicate date ${d}. Remove or change the duplicate row.`, 'err'); return; }
+          seen.add(d);
+          entries.push({ date: d, reason: r });
+        }
+        if (!entries.length) { showKaMsg('Please add at least one Date + Reason row.', 'err'); return; }
+        payload = { query, emp_code, entries };
+      } else {
+        const from_date = document.getElementById('ka-from').value.trim();
+        const to_date = document.getElementById('ka-to').value.trim() || from_date;
+        const reason = document.getElementById('ka-reason').value.trim();
+        if (!from_date) { showKaMsg('Please select a From Date.', 'err'); return; }
+        if (to_date < from_date) { showKaMsg('To Date cannot be earlier than From Date.', 'err'); return; }
+        if (!reason) { showKaMsg('Please enter a Reason.', 'err'); return; }
+        payload = { query, emp_code, from_date, to_date, reason };
+      }
+
       setButtonsDisabled(true);
       showKaMsg('Submitting attendance request...', 'info');
       try {
         const res = await fetch('/api/karmik/add-attendance', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ query, emp_code, from_date, to_date, reason }),
+          body: JSON.stringify(payload),
         });
         const data = await res.json();
         showKaMsg(data.message || data.error || 'Request submitted.', res.ok ? 'info' : 'err');
@@ -1184,7 +1297,10 @@ DASHBOARD_HTML = """<!doctype html>
           showKaMsg(`${empLabel}: ${data.error}`, 'err');
         } else {
           const kind = data.failed === 0 ? 'ok' : 'err';
-          showKaMsg(`${empLabel}: ${data.succeeded}/${data.total} saved (${data.from_date} to ${data.to_date}, ${data.check_in_time}–${data.check_out_time}).`, kind);
+          const spanLabel = data.mode === 'individual'
+            ? `${data.total} date${data.total === 1 ? '' : 's'}`
+            : `${data.from_date} to ${data.to_date}`;
+          showKaMsg(`${empLabel}: ${data.succeeded}/${data.total} saved (${spanLabel}, ${data.check_in_time}–${data.check_out_time}).`, kind);
         }
         const wrap = document.getElementById('ka-res-wrap');
         const meta = document.getElementById('ka-res-meta');
@@ -1192,10 +1308,11 @@ DASHBOARD_HTML = """<!doctype html>
         const rows = data.results || [];
         if (rows.length) {
           wrap.style.display = 'block';
-          meta.textContent = `Last run (${data.updated_at}) · Reason: "${data.reason}"`;
+          meta.textContent = `Last run (${data.updated_at}) · Mode: ${data.mode === 'individual' ? 'Individual Dates' : 'From → To Range'}`;
           tbody.innerHTML = rows.map(r =>
             `<tr>` +
             `<td>${esc(r.date)}</td>` +
+            `<td>${esc(r.reason || data.reason || '-')}</td>` +
             `<td><span class="badge ${esc(r.status)}">${esc(r.status)}</span></td>` +
             `<td>${esc(r.message)}</td>` +
             `</tr>`

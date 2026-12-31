@@ -1360,37 +1360,65 @@ async def _fill_add_attendance_modal(
     }
 
 
+def normalize_attendance_entries(entries, max_entries=31):
+    """Validate per-row [{date, reason}] entries and return cleaned list."""
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("Please add at least one Date + Reason entry.")
+    if len(entries) > max_entries:
+        raise ValueError(f"Please submit at most {max_entries} entries at a time.")
+    cleaned = []
+    seen = set()
+    for i, item in enumerate(entries, 1):
+        if not isinstance(item, dict):
+            raise ValueError(f"Entry #{i} is invalid.")
+        d = _parse_iso_date(item.get("date"), f"Entry #{i} date").isoformat()
+        r = str(item.get("reason") or "").strip()
+        if not r:
+            raise ValueError(f"Reason is required for date {d}.")
+        if d in seen:
+            raise ValueError(f"Duplicate date '{d}' in the same submission.")
+        seen.add(d)
+        cleaned.append({"date": d, "reason": r})
+    return cleaned
+
+
 async def add_karmik_attendance(
     query,
-    from_date,
+    from_date=None,
     to_date=None,
     check_in_time="06:00",
     check_out_time="11:30",
     reason="",
     emp_code=None,
     dry_run=False,
+    entries=None,
 ):
-    """Add manual attendance in Karmik for one date or an inclusive From -> To range.
+    """Add manual attendance in Karmik for either:
+      - `entries`: list of {"date": "YYYY-MM-DD", "reason": "..."} (per-date reasons), OR
+      - `from_date` / `to_date` / `reason`: inclusive date range with a shared reason.
 
-    For every date in the range:
-      - Check-in Date == Check-out Date == date
-      - Check-in Time == check_in_time (default 06:00)
-      - Check-out Time == check_out_time (default 11:00)
-      - Reason == reason (shared across the entire range)
+    For every entry:
+      - Check-in Date == Check-out Date == entry date
+      - Check-in Time & Check-out Time auto-adjusted to employee's project window
+        (default 06:00 check-in, 11:30 check-out for GUNTUR #601)
     """
     q = str(query or "").strip()
     if not q:
         raise ValueError("Employee name, Aadhaar, mobile, or PAN is required.")
-    dates = expand_date_range(from_date, to_date)
     ci_time = _validate_hhmm(check_in_time, "Check-in time")
     co_time = _validate_hhmm(check_out_time, "Check-out time")
     if co_time <= ci_time:
         raise ValueError(
             f"Check-out time ({co_time}) must be later than Check-in time ({ci_time})."
         )
-    reason_clean = str(reason or "").strip()
-    if not reason_clean:
-        raise ValueError("Reason is required.")
+    if entries is not None:
+        items = normalize_attendance_entries(entries)
+    else:
+        dates = expand_date_range(from_date, to_date)
+        reason_clean = str(reason or "").strip()
+        if not reason_clean:
+            raise ValueError("Reason is required.")
+        items = [{"date": d, "reason": reason_clean} for d in dates]
 
     karmik_url = (os.environ.get("KARMIK_URL") or KARMIK_URL).strip()
     chosen_emp = None
@@ -1410,7 +1438,9 @@ async def add_karmik_attendance(
 
             add_btn = await _login_and_open_attendance(page, karmik_url)
 
-            for idx, date_str in enumerate(dates):
+            for idx, entry in enumerate(items):
+                date_str = entry["date"]
+                entry_reason = entry["reason"]
                 modal = await _open_add_attendance_modal(page, add_btn)
                 try:
                     emp = await _fill_add_attendance_modal(
@@ -1420,7 +1450,7 @@ async def add_karmik_attendance(
                         date_str=date_str,
                         check_in_time=ci_time,
                         check_out_time=co_time,
-                        reason=reason_clean,
+                        reason=entry_reason,
                         emp_code=emp_code or (chosen_emp["emp_code"] if chosen_emp else None),
                     )
                     chosen_emp = chosen_emp or {"name": emp["name"], "emp_code": emp["emp_code"]}
@@ -1435,7 +1465,7 @@ async def add_karmik_attendance(
                         await cancel_btn.click()
                     if idx == 0:
                         raise
-                    results.append({"date": date_str, "status": "error", "message": str(exc)})
+                    results.append({"date": date_str, "reason": entry_reason, "status": "error", "message": str(exc)})
                     continue
 
                 save_btn = modal.locator('button[type="submit"]:has-text("Save Attendance")').first
@@ -1445,6 +1475,7 @@ async def add_karmik_attendance(
                         await cancel_btn.click()
                     results.append({
                         "date": date_str,
+                        "reason": entry_reason,
                         "status": "error",
                         "message": "Save Attendance button remained disabled after filling all fields.",
                     })
@@ -1462,6 +1493,7 @@ async def add_karmik_attendance(
                     await modal.wait_for(state="hidden", timeout=5_000)
                     results.append({
                         "date": date_str,
+                        "reason": entry_reason,
                         "status": "dry_run",
                         "message": f"Verified form: dates={vals['dates']}, times={vals['times']}, reason='{vals['reason']}'",
                     })
@@ -1487,6 +1519,7 @@ async def add_karmik_attendance(
                     await page.wait_for_timeout(300)
                     results.append({
                         "date": date_str,
+                        "reason": entry_reason,
                         "status": "ok",
                         "message": f"Saved {date_str} ({ci_used}\u2013{co_used}).",
                     })
@@ -1513,14 +1546,16 @@ async def add_karmik_attendance(
                             pass
                     results.append({
                         "date": date_str,
+                        "reason": entry_reason,
                         "status": "error",
                         "message": err_msg,
                     })
                     # Stop early on project time-window validation errors (every remaining date would hit the same error)
                     if "outside the project window" in err_msg.lower():
-                        for rem in dates[idx + 1:]:
+                        for rem in items[idx + 1:]:
                             results.append({
-                                "date": rem,
+                                "date": rem["date"],
+                                "reason": rem["reason"],
                                 "status": "skipped",
                                 "message": "Skipped due to project time-window validation error above.",
                             })
@@ -1532,6 +1567,7 @@ async def add_karmik_attendance(
                     await page.wait_for_timeout(300)
                     results.append({
                         "date": date_str,
+                        "reason": entry_reason,
                         "status": "ok",
                         "message": f"Saved {date_str} ({ci_used}\u2013{co_used}).",
                     })
@@ -1556,22 +1592,27 @@ async def add_karmik_attendance(
                             pass
                     results.append({
                         "date": date_str,
+                        "reason": entry_reason,
                         "status": "error",
                         "message": err_txt or "Modal stayed open after clicking Save Attendance.",
                     })
         finally:
             await browser.close()
 
+    unique_reasons = list(dict.fromkeys(it["reason"] for it in items))
+    reason_summary = unique_reasons[0] if len(unique_reasons) == 1 else f"{len(unique_reasons)} different reasons"
+    dates_list = [it["date"] for it in items]
     succeeded = sum(1 for r in results if r["status"] in ("ok", "dry_run"))
     failed = sum(1 for r in results if r["status"] == "error")
     return {
         "employee_name": chosen_emp["name"] if chosen_emp else q,
         "emp_code": chosen_emp["emp_code"] if chosen_emp else (emp_code or ""),
-        "from_date": dates[0],
-        "to_date": dates[-1],
+        "from_date": min(dates_list),
+        "to_date": max(dates_list),
         "check_in_time": actual_ci,
         "check_out_time": actual_co,
-        "reason": reason_clean,
+        "reason": reason_summary,
+        "mode": "individual" if entries is not None else "range",
         "dry_run": bool(dry_run),
         "total": len(results),
         "succeeded": succeeded,
