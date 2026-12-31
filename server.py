@@ -544,7 +544,7 @@ def api_karmik_add_attendance():
     from_date = str(body.get("from_date") or "").strip()
     to_date = str(body.get("to_date") or "").strip() or from_date
     check_in_time = str(body.get("check_in_time") or "06:00").strip()
-    check_out_time = str(body.get("check_out_time") or "11:00").strip()
+    check_out_time = str(body.get("check_out_time") or "11:30").strip()
     reason = str(body.get("reason") or "").strip()
 
     try:
@@ -585,7 +585,7 @@ def api_karmik_add_attendance():
             emp_label = f"{res['employee_name']} ({res['emp_code']})" if res.get("emp_code") else res["employee_name"]
             msg = (
                 f"{emp_label}: {res['succeeded']}/{res['total']} saved "
-                f"({res['from_date']} to {res['to_date']}, {ci}\u2013{co})."
+                f"({res['from_date']} to {res['to_date']}, {res['check_in_time']}\u2013{res['check_out_time']})."
             )
             _record_finish(job_id, "manual", started_at, status, msg)
         except Exception as exc:
@@ -956,7 +956,7 @@ DASHBOARD_HTML = """<!doctype html>
     <div class="tab-pane" id="pane-karmik">
       <div class="karmik-hero">
         <h2>Add Attendance (Manual Entry)</h2>
-        <p class="ka-note">Search an employee by <strong>Name, Aadhaar, Mobile, or PAN</strong>, pick the exact match, choose a single date or a <strong>From &rarr; To</strong> date range, and enter the <strong>Reason</strong>. Check-in Date and Check-out Date are automatically set to the same date for every day in the range, with the same Reason.</p>
+        <p class="ka-note">Search an employee by <strong>Name, Aadhaar, Mobile, or PAN</strong>, pick the exact match, choose a single date or a <strong>From &rarr; To</strong> date range, and enter the <strong>Reason</strong>. Check-in Date and Check-out Date are automatically set to the same date, times are picked automatically inside the employee&rsquo;s project window (<strong>06:00</strong> check-in, <strong>11:30</strong> check-out for Guntur #601), and the same Reason is applied to every date.</p>
         <div class="ka-search-row">
           <div class="ka-field">
             <label for="ka-query">Employee Search (Name / Aadhaar / Mobile / PAN) *</label>
@@ -976,14 +976,6 @@ DASHBOARD_HTML = """<!doctype html>
           <div class="ka-field">
             <label for="ka-to">To Date (optional, same as From for 1 day)</label>
             <input id="ka-to" type="date" />
-          </div>
-          <div class="ka-field">
-            <label for="ka-in">Check-in Time *</label>
-            <input id="ka-in" type="time" value="06:00" />
-          </div>
-          <div class="ka-field">
-            <label for="ka-out">Check-out Time *</label>
-            <input id="ka-out" type="time" value="11:00" />
           </div>
         </div>
         <div class="ka-field" style="margin-bottom:14px;">
@@ -1159,13 +1151,10 @@ DASHBOARD_HTML = """<!doctype html>
       const emp_code = (empWrap.style.display !== 'none' && empSel.value) ? empSel.value : '';
       const from_date = document.getElementById('ka-from').value.trim();
       const to_date = document.getElementById('ka-to').value.trim() || from_date;
-      const check_in_time = document.getElementById('ka-in').value.trim() || '06:00';
-      const check_out_time = document.getElementById('ka-out').value.trim() || '11:00';
       const reason = document.getElementById('ka-reason').value.trim();
       if (!query) { showKaMsg('Please enter an employee name, Aadhaar, mobile, or PAN.', 'err'); return; }
       if (!from_date) { showKaMsg('Please select a From Date.', 'err'); return; }
       if (to_date < from_date) { showKaMsg('To Date cannot be earlier than From Date.', 'err'); return; }
-      if (check_out_time <= check_in_time) { showKaMsg('Check-out Time must be later than Check-in Time.', 'err'); return; }
       if (!reason) { showKaMsg('Please enter a Reason.', 'err'); return; }
       setButtonsDisabled(true);
       showKaMsg('Submitting attendance request...', 'info');
@@ -1173,7 +1162,7 @@ DASHBOARD_HTML = """<!doctype html>
         const res = await fetch('/api/karmik/add-attendance', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ query, emp_code, from_date, to_date, check_in_time, check_out_time, reason }),
+          body: JSON.stringify({ query, emp_code, from_date, to_date, reason }),
         });
         const data = await res.json();
         showKaMsg(data.message || data.error || 'Request submitted.', res.ok ? 'info' : 'err');

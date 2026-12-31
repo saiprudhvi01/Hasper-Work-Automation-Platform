@@ -1283,17 +1283,56 @@ def _pick_matching_employee(items, query, emp_code=None):
     )
 
 
+def _hhmm_from_window(raw):
+    """Extract 'HH:MM' from Karmik window values like '11:30:00' or '11:30'."""
+    m = re.match(r"^(\d{2}:\d{2})", str(raw or "").strip())
+    return m.group(1) if m else None
+
+
+def _clamp_time_to_window(target_hhmm, win_start, win_end):
+    """Keep target_hhmm inside [win_start, win_end]; adjust to nearest boundary if outside."""
+    if win_start and target_hhmm < win_start:
+        return win_start
+    if win_end and target_hhmm > win_end:
+        return win_end
+    return target_hhmm
+
+
 async def _fill_add_attendance_modal(
     modal, page, query, date_str, check_in_time, check_out_time, reason, emp_code=None
 ):
-    """Fill the Add Attendance modal for one date and return the chosen employee dict."""
+    """Fill the Add Attendance modal for one date and return the chosen employee dict.
+
+    Automatically reads Karmik's `employee-window` API response so check-in and
+    check-out times always satisfy the employee's project window.
+    """
     dd_wrap, items = await _search_employee_dropdown(modal, page, query)
     chosen = _pick_matching_employee(items, query, emp_code=emp_code)
 
-    # Click the exact result button inside the popover
+    # Capture project allowed window triggered when selecting the employee
+    win_data = None
     popover_btns = dd_wrap.locator('div.absolute button[type="button"]')
-    await popover_btns.nth(chosen["idx"]).click()
-    await page.wait_for_timeout(300)
+    try:
+        async with page.expect_response(
+            lambda r: "employee-window" in r.url.lower() and r.status == 200,
+            timeout=6_000,
+        ) as win_info:
+            await popover_btns.nth(chosen["idx"]).click()
+        win_data = await (await win_info.value).json()
+    except Exception:
+        await page.wait_for_timeout(400)
+
+    # Automatically adjust times into the employee's project window when known
+    ci_final = check_in_time
+    co_final = check_out_time
+    if isinstance(win_data, dict):
+        w = win_data.get("window") or {}
+        ci_start = _hhmm_from_window(w.get("checkinStart"))
+        ci_end = _hhmm_from_window(w.get("checkinEnd"))
+        co_start = _hhmm_from_window(w.get("checkoutStart"))
+        co_end = _hhmm_from_window(w.get("checkoutEnd"))
+        ci_final = _clamp_time_to_window(ci_final, ci_start, ci_end)
+        co_final = _clamp_time_to_window(co_final, co_start, co_end)
 
     # Check-in Date and Check-out Date MUST be the same date
     date_inputs = modal.locator('input[type="date"]')
@@ -1302,18 +1341,23 @@ async def _fill_add_attendance_modal(
     await date_inputs.nth(0).fill(date_str)
     await date_inputs.nth(1).fill(date_str)
 
-    # Check-in Time and Check-out Time
+    # Check-in Time and Check-out Time (auto-adjusted to project window)
     time_inputs = modal.locator('input[type="time"]')
     if await time_inputs.count() < 2:
         raise RuntimeError("Could not find both Check-in Time and Check-out Time fields in modal.")
-    await time_inputs.nth(0).fill(check_in_time)
-    await time_inputs.nth(1).fill(check_out_time)
+    await time_inputs.nth(0).fill(ci_final)
+    await time_inputs.nth(1).fill(co_final)
 
     # Reason (same reason applied to every date in the range)
     reason_box = modal.locator("textarea").first
     await reason_box.fill(reason)
     await page.wait_for_timeout(200)
-    return {"name": chosen["name"], "emp_code": chosen["emp_code"]}
+    return {
+        "name": chosen["name"],
+        "emp_code": chosen["emp_code"],
+        "check_in_time": ci_final,
+        "check_out_time": co_final,
+    }
 
 
 async def add_karmik_attendance(
@@ -1321,7 +1365,7 @@ async def add_karmik_attendance(
     from_date,
     to_date=None,
     check_in_time="06:00",
-    check_out_time="11:00",
+    check_out_time="11:30",
     reason="",
     emp_code=None,
     dry_run=False,
@@ -1350,6 +1394,8 @@ async def add_karmik_attendance(
 
     karmik_url = (os.environ.get("KARMIK_URL") or KARMIK_URL).strip()
     chosen_emp = None
+    actual_ci = ci_time
+    actual_co = co_time
     results = []
 
     async with async_playwright() as p:
@@ -1377,7 +1423,11 @@ async def add_karmik_attendance(
                         reason=reason_clean,
                         emp_code=emp_code or (chosen_emp["emp_code"] if chosen_emp else None),
                     )
-                    chosen_emp = chosen_emp or emp
+                    chosen_emp = chosen_emp or {"name": emp["name"], "emp_code": emp["emp_code"]}
+                    ci_used = emp.get("check_in_time") or ci_time
+                    co_used = emp.get("check_out_time") or co_time
+                    actual_ci = ci_used
+                    actual_co = co_used
                 except Exception as exc:
                     # Close modal cleanly before failing or moving on
                     cancel_btn = modal.locator('button:has-text("Cancel")').first
@@ -1417,22 +1467,85 @@ async def add_karmik_attendance(
                     })
                     continue
 
-                await save_btn.click()
+                # Listen for the POST /dashboard/attendance API response so we report exact Karmik errors immediately
+                save_resp = None
                 try:
-                    await modal.wait_for(state="hidden", timeout=15_000)
-                    await page.wait_for_timeout(400)
+                    async with page.expect_response(
+                        lambda r: r.request.method == "POST" and "/dashboard/attendance" in r.url.lower(),
+                        timeout=15_000,
+                    ) as resp_info:
+                        await save_btn.click()
+                    save_resp = await resp_info.value
+                except Exception:
+                    pass
+
+                if save_resp is not None and 200 <= save_resp.status < 300:
+                    try:
+                        await modal.wait_for(state="hidden", timeout=10_000)
+                    except Exception:
+                        pass
+                    await page.wait_for_timeout(300)
                     results.append({
                         "date": date_str,
                         "status": "ok",
-                        "message": f"Saved {date_str} ({ci_time}\u2013{co_time}).",
+                        "message": f"Saved {date_str} ({ci_used}\u2013{co_used}).",
+                    })
+                    continue
+
+                if save_resp is not None and save_resp.status >= 400:
+                    api_msg = ""
+                    try:
+                        payload = await save_resp.json()
+                        if isinstance(payload, dict):
+                            api_msg = str(payload.get("message") or payload.get("error") or "").strip()
+                    except Exception:
+                        try:
+                            api_msg = (await save_resp.text()).strip()[:300]
+                        except Exception:
+                            api_msg = ""
+                    err_msg = api_msg or f"Karmik rejected request (HTTP {save_resp.status})."
+                    cancel_btn = modal.locator('button:has-text("Cancel")').first
+                    if await cancel_btn.count() > 0 and await cancel_btn.is_visible():
+                        await cancel_btn.click()
+                        try:
+                            await modal.wait_for(state="hidden", timeout=5_000)
+                        except Exception:
+                            pass
+                    results.append({
+                        "date": date_str,
+                        "status": "error",
+                        "message": err_msg,
+                    })
+                    # Stop early on project time-window validation errors (every remaining date would hit the same error)
+                    if "outside the project window" in err_msg.lower():
+                        for rem in dates[idx + 1:]:
+                            results.append({
+                                "date": rem,
+                                "status": "skipped",
+                                "message": "Skipped due to project time-window validation error above.",
+                            })
+                        break
+                    continue
+
+                try:
+                    await modal.wait_for(state="hidden", timeout=10_000)
+                    await page.wait_for_timeout(300)
+                    results.append({
+                        "date": date_str,
+                        "status": "ok",
+                        "message": f"Saved {date_str} ({ci_used}\u2013{co_used}).",
                     })
                 except Exception:
                     err_txt = await modal.evaluate("""(el) => {
                         const clean = s => (s || '').replace(/\\s+/g, ' ').trim();
-                        const alerts = [...el.querySelectorAll('[role="alert"], .text-red-500, .text-red-600, .text-rose-500, p')]
+                        const msgs = [...el.querySelectorAll('[role="alert"], form > div[style*="border"]')]
                             .map(n => clean(n.innerText))
-                            .filter(t => t && /error|fail|already|exist|invalid|required|duplicate/i.test(t));
-                        return alerts[0] || '';
+                            .filter(t => t && !/^GUNTUR|^Employee/i.test(t));
+                        if (msgs.length) return msgs[msgs.length - 1];
+                        const ps = [...el.querySelectorAll('p')]
+                            .map(n => clean(n.innerText))
+                            .filter(t => t && !/^(manual entry|allowed:)/i.test(t));
+                        return ps[ps.length - 1] || '';
                     }""")
                     cancel_btn = modal.locator('button:has-text("Cancel")').first
                     if await cancel_btn.count() > 0 and await cancel_btn.is_visible():
@@ -1456,8 +1569,8 @@ async def add_karmik_attendance(
         "emp_code": chosen_emp["emp_code"] if chosen_emp else (emp_code or ""),
         "from_date": dates[0],
         "to_date": dates[-1],
-        "check_in_time": ci_time,
-        "check_out_time": co_time,
+        "check_in_time": actual_ci,
+        "check_out_time": actual_co,
         "reason": reason_clean,
         "dry_run": bool(dry_run),
         "total": len(results),
